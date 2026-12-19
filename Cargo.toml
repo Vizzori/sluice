@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = ["crates/sluice", "tests/acceptance"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+rust-version = "1.97"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"

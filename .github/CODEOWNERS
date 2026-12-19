@@ -1,0 +1,5 @@
+# A change to the price table is reviewed by a person (SLUICE-ARCH-METERING).
+/prices/ @ybotok
+# The quality gate and the pinned docs revision.
+/.github/ @ybotok
+/rust-toolchain.toml @ybotok

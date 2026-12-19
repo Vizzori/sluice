@@ -1,0 +1,113 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  LOAM: "@ybotok/loam@0.2.0-alpha.22"
+
+jobs:
+  fmt:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - run: cargo fmt --all --check
+
+  clippy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets -- -D warnings
+
+  unit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --exclude sluice-acceptance --all-targets
+      - run: cargo test -p sluice-acceptance --lib
+
+  gherkin:
+    # The committed Gherkin is exactly what loam generates from the pinned docs revision.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: scripts/docs-checkout.sh
+      - run: npx -y "$LOAM" gherkin FEAT-0 --service sluice
+      - run: git diff --exit-code -- tests/acceptance/features
+      - run: test -z "$(git status --porcelain -- tests/acceptance/features)"
+
+  acceptance:
+    # Phase 1: red by design. The binary is a stub that answers every operation with 501
+    # until the implementation lands; no test is skipped or weakened to make this green.
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres-ci-only
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s
+          --health-retries 30
+    env:
+      SLUICE_TEST_DATABASE_URL: postgres://postgres:postgres-ci-only@127.0.0.1:5432/postgres
+      SLUICE_ACCEPTANCE_REPORT: ${{ github.workspace }}/target/acceptance/report.xml
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p sluice
+      - run: cargo test -p sluice-acceptance --test acceptance
+      - name: Summary
+        if: always()
+        run: python3 scripts/junit-summary.py "$SLUICE_ACCEPTANCE_REPORT" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: acceptance-report
+          path: target/acceptance/report.xml
+
+  coverage:
+    # Runs once the suite is green, that is once the implementation lands, and then holds
+    # the line: unit and acceptance tests together must cover this share of sluice's lines.
+    needs: [unit, acceptance]
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres-ci-only
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s
+          --health-retries 30
+    env:
+      SLUICE_TEST_DATABASE_URL: postgres://postgres:postgres-ci-only@127.0.0.1:5432/postgres
+      COVERAGE_MIN_LINES: "80"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Instrumented unit and acceptance tests
+        run: |
+          source <(cargo llvm-cov show-env --export-prefix)
+          cargo llvm-cov clean --workspace
+          cargo build -p sluice
+          cargo test --workspace --exclude sluice-acceptance --all-targets
+          SLUICE_BIN="${CARGO_LLVM_COV_TARGET_DIR}/debug/sluice" cargo test -p sluice-acceptance --test acceptance
+          cargo llvm-cov report --package sluice --fail-under-lines "$COVERAGE_MIN_LINES" --summary-only
