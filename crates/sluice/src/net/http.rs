@@ -25,7 +25,8 @@ use tokio::{
 };
 use tokio_rustls::TlsAcceptor;
 
-use crate::{log, tls};
+use super::tls;
+use crate::kernel::log;
 
 pub type Body = Full<Bytes>;
 
@@ -200,6 +201,10 @@ where
     H: Fn(Request<Incoming>, Peer) -> F + Send + 'static,
     F: Future<Output = Response<Body>> + Send + 'static,
 {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "without it the connection is slower, not wrong"
+    )]
     let _ = stream.set_nodelay(true);
     let Some(acceptor) = tls else {
         return requests(stream, Peer { name: None }, watcher, handler).await;
@@ -230,7 +235,10 @@ where
         .timer(TokioTimer::new())
         .header_read_timeout(REQUEST_HEAD_WITHIN)
         .serve_connection(TokioIo::new(stream), service);
-    // The client closing its side is how most connections end.
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "the client closing its side is how most connections end"
+    )]
     let _ = watcher.watch(connection).await;
 }
 
@@ -245,6 +253,10 @@ pub fn stop_signal() -> Result<watch::Receiver<bool>> {
             _ = interrupt.recv() => {}
         }
         log::info("stopping", json!({}));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "with no listener left there is nobody to tell"
+        )]
         let _ = stop.send(true);
     });
     Ok(stopped)

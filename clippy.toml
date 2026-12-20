@@ -1,0 +1,17 @@
+# The numbers and the tests' freedoms behind the rules in `Cargo.toml`. `docs/CODE-STYLE.md` says
+# why each rule is there.
+
+too-many-arguments-threshold = 4
+
+# A unit test that panics has failed, which is what it is for.
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
+allow-print-in-tests = true
+allow-unwrap-in-tests = true
+
+disallowed-methods = [
+    { path = "std::env::args", reason = "main reads the command line, and nothing else does" },
+    { path = "std::io::stderr", reason = "kernel::log is the only log" },
+    { path = "std::io::stdout", reason = "only an operator command prints" },
+]

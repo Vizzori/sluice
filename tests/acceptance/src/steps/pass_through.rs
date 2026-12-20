@@ -411,10 +411,9 @@ async fn reserved_while_held(
             format!("a held request answered {}", r.status)
         })?;
     }
-    w.spend_until(&agent.attempt, 10, "nothing reserved", |s| {
-        s.reserved.is_zero()
-    })
-    .await?;
+    w.spend_until(&agent.attempt, 10, |s| s.reserved.is_zero())
+        .await
+        .context("nothing reserved")?;
     Ok(s.reserved)
 }
 
@@ -449,15 +448,10 @@ pub async fn agent_stream(
     let agent = w.agent().await?;
     let dep = w.dep().await?;
     let client = dep.vm_client(agent.source)?;
-    let mut req = client
+    let req = client
         .post(format!("{}{}", dep.attempt_edge_base(), format.path()))
         .json(&body);
-    req = match format {
-        Format::Messages => req
-            .header("x-api-key", &agent.ticket)
-            .header("anthropic-version", "2023-06-01"),
-        _ => req.bearer_auth(&agent.ticket),
-    };
+    let req = format.sign(req, &agent.ticket);
     Ok(read_run(req)
         .await?
         .into_answer(format!("stream {}", format.path())))

@@ -7,21 +7,23 @@
 
 mod admin;
 mod config;
-mod contract;
-mod core;
-mod http;
-mod log;
+mod kernel;
+mod net;
 mod ops;
+mod parts;
 mod prices;
 mod store;
-mod stub;
-mod tls;
 
 use std::{path::PathBuf, process::ExitCode};
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::json;
+
+use crate::{
+    kernel::log,
+    parts::{core, stub},
+};
 
 #[derive(Parser)]
 #[command(name = "sluice", about = "The narrow model gateway")]
@@ -67,6 +69,10 @@ enum OpsCommand {
 }
 
 #[tokio::main]
+#[expect(
+    clippy::print_stderr,
+    reason = "an operator command tells its failure to the person who ran it"
+)]
 async fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::Ops { command } => {

@@ -57,10 +57,19 @@ impl Format {
             Format::Chat => "/v1/chat/completions",
         }
     }
+    /// Put `ticket` where a client of the format puts its key.
+    pub fn sign(self, request: reqwest::RequestBuilder, ticket: &str) -> reqwest::RequestBuilder {
+        match self {
+            Format::Messages => request
+                .header("x-api-key", ticket)
+                .header("anthropic-version", "2023-06-01"),
+            Format::Responses | Format::Chat => request.bearer_auth(ticket),
+        }
+    }
     pub fn kind(self) -> Kind {
         match self {
             Format::Messages => Kind::Anthropic,
-            _ => Kind::OpenAi,
+            Format::Responses | Format::Chat => Kind::OpenAi,
         }
     }
     pub fn route(self) -> &'static str {
@@ -223,6 +232,48 @@ impl StreamRun {
 pub const VM_ADDRESS: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 pub const OTHER_VM_ADDRESS: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
 
+/// A request sent from an attempt's VM to the attempt edge.
+pub struct VmRequest<'a> {
+    pub source: IpAddr,
+    /// Goes in the key header of the format the path belongs to.
+    pub ticket: Option<&'a str>,
+    pub method: reqwest::Method,
+    pub path: &'a str,
+    pub body: Option<Vec<u8>>,
+    pub headers: &'a [(String, String)],
+}
+
+impl<'a> VmRequest<'a> {
+    /// An ordinary Messages request.
+    pub fn messages(source: IpAddr, ticket: Option<&'a str>, body: &Value) -> Result<Self> {
+        Ok(Self {
+            source,
+            ticket,
+            method: reqwest::Method::POST,
+            path: Format::Messages.path(),
+            body: Some(serde_json::to_vec(body)?),
+            headers: &[],
+        })
+    }
+}
+
+/// What plow asks to have registered for an attempt.
+pub struct Registration<'a> {
+    pub team: &'a str,
+    pub budget: Decimal,
+    pub reserved_for: &'a str,
+}
+
+impl<'a> Registration<'a> {
+    pub fn new(team: &'a str, budget: Decimal, reserved_for: &'a str) -> Self {
+        Self {
+            team,
+            budget,
+            reserved_for,
+        }
+    }
+}
+
 #[derive(cucumber::World)]
 #[world(init = Self::new)]
 pub struct SluiceWorld {
@@ -242,7 +293,7 @@ pub struct SluiceWorld {
     pub last: Option<Answer>,
     pub answers: Vec<Answer>,
     /// The provider's request count when the When step began, or why it could not be read.
-    pub mock_mark: Option<Result<u64, String>>,
+    pub mock_mark: Option<Result<usize, String>>,
     pub spend_snapshot: Option<Spend>,
     pub held: Vec<Held>,
     pub runs: Vec<StreamRun>,
@@ -267,7 +318,7 @@ fn rfc3339(t: OffsetDateTime) -> String {
 }
 
 impl SluiceWorld {
-    async fn new() -> Result<Self> {
+    fn new() -> Result<Self> {
         Ok(Self {
             dep: None,
             prices: Arc::new(PriceTable::load()?),
@@ -390,13 +441,12 @@ impl SluiceWorld {
     }
 
     /// Register an attempt and require 201.
-    pub async fn register(
-        &mut self,
-        id: &str,
-        team: &str,
-        budget: Decimal,
-        reserved_for: &str,
-    ) -> Result<()> {
+    pub async fn register(&mut self, id: &str, asked: Registration<'_>) -> Result<()> {
+        let Registration {
+            team,
+            budget,
+            reserved_for,
+        } = asked;
         let body = Self::registration_body(team, budget, reserved_for);
         let a = self.register_raw(id, body).await?;
         a.expect_status(201)
@@ -493,12 +543,12 @@ impl SluiceWorld {
         Ok(())
     }
 
-    /// Poll the attempt's spend until `pred` holds, for at most `secs` seconds.
+    /// Poll the attempt's spend until `pred` holds, for at most `secs` seconds. The caller says
+    /// in the error's context what it waited for.
     pub async fn spend_until(
         &mut self,
         id: &str,
         secs: u64,
-        what: &str,
         pred: impl Fn(&Spend) -> bool,
     ) -> Result<Spend> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
@@ -509,7 +559,7 @@ impl SluiceWorld {
             }
             if tokio::time::Instant::now() > deadline {
                 bail!(
-                    "within {secs} s, the spend of {id} never showed {what}: {}",
+                    "within {secs} s, the spend of {id} never showed it: {}",
                     s.raw
                 );
             }
@@ -585,7 +635,8 @@ impl SluiceWorld {
     ) -> Result<Agent> {
         let kind = self.team(team)?.kind;
         let id = self.next_id("att");
-        self.register(&id, team, budget, "PT30M").await?;
+        self.register(&id, Registration::new(team, budget, "PT30M"))
+            .await?;
         let ticket = self.ticket(&id, key_ttl, None).await?;
         let agent = Agent {
             attempt: id.clone(),
@@ -609,17 +660,16 @@ impl SluiceWorld {
         }
     }
 
-    /// Send from the VM through the attempt edge, with `ticket` (if any) in the key header of
-    /// the format the path belongs to.
-    pub async fn vm_send(
-        &mut self,
-        source: IpAddr,
-        ticket: Option<&str>,
-        method: reqwest::Method,
-        path: &str,
-        body: Option<Vec<u8>>,
-        headers: &[(String, String)],
-    ) -> Result<reqwest::Response> {
+    /// Send from a VM through the attempt edge.
+    pub async fn vm_send(&mut self, sent: VmRequest<'_>) -> Result<reqwest::Response> {
+        let VmRequest {
+            source,
+            ticket,
+            method,
+            path,
+            body,
+            headers,
+        } = sent;
         let dep = self.dep().await?;
         let url = format!("{}{path}", dep.attempt_edge_base());
         let client = dep.vm_client(source)?;
@@ -648,14 +698,14 @@ impl SluiceWorld {
         let agent = self.agent().await?;
         let headers = self.pending_headers.clone();
         let res = self
-            .vm_send(
-                agent.source,
-                Some(&agent.ticket),
-                reqwest::Method::POST,
+            .vm_send(VmRequest {
+                source: agent.source,
+                ticket: Some(&agent.ticket),
+                method: reqwest::Method::POST,
                 path,
-                Some(serde_json::to_vec(body)?),
-                &headers,
-            )
+                body: Some(serde_json::to_vec(body)?),
+                headers: &headers,
+            })
             .await
             .with_context(|| format!("POST {path} through the attempt edge"))?;
         Answer::read(format!("POST {path} (attempt edge)"), res).await
@@ -664,14 +714,14 @@ impl SluiceWorld {
     pub async fn agent_get(&mut self, path: &str) -> Result<Answer> {
         let agent = self.agent().await?;
         let res = self
-            .vm_send(
-                agent.source,
-                Some(&agent.ticket),
-                reqwest::Method::GET,
+            .vm_send(VmRequest {
+                source: agent.source,
+                ticket: Some(&agent.ticket),
+                method: reqwest::Method::GET,
                 path,
-                None,
-                &[],
-            )
+                body: None,
+                headers: &[],
+            })
             .await
             .with_context(|| format!("GET {path} through the attempt edge"))?;
         Answer::read(format!("GET {path} (attempt edge)"), res).await
@@ -735,13 +785,7 @@ impl SluiceWorld {
         let dep = self.dep().await?;
         let url = format!("{}{}", dep.attempt_edge_base(), format.path());
         let client = dep.vm_client(agent.source)?;
-        let mut req = client.post(url).json(&body);
-        req = match format {
-            Format::Messages => req
-                .header("x-api-key", &agent.ticket)
-                .header("anthropic-version", "2023-06-01"),
-            _ => req.bearer_auth(&agent.ticket),
-        };
+        let req = format.sign(client.post(url).json(&body), &agent.ticket);
         let (first_event, first_event_read) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(read_run_telling(req, stream.then_some(first_event)));
         self.held.push(Held {
@@ -793,7 +837,7 @@ impl SluiceWorld {
     /// Note how many requests the provider has received, before the When step sends.
     pub async fn mark_provider(&mut self) {
         let r = match self.mock().await {
-            Ok(m) => m.requests().await.map(|r| r.len() as u64),
+            Ok(m) => m.requests().await.map(|r| r.len()),
             Err(e) => Err(e),
         };
         self.mock_mark = Some(r.map_err(|e| format!("{e:#}")));
@@ -807,7 +851,7 @@ impl SluiceWorld {
             None => 0,
         };
         let all = self.mock().await?.requests().await?;
-        Ok(all.into_iter().skip(mark as usize).collect())
+        Ok(all.into_iter().skip(mark).collect())
     }
 
     pub async fn snapshot_spend(&mut self) -> Result<()> {
@@ -932,6 +976,10 @@ async fn read_run_telling(
                     .replace("\r\n", "\n")
                     .contains("\n\n");
                 if whole_event && let Some(tell) = first_event.take() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "a step that no longer waits for the first event needs no word of it"
+                    )]
                     let _ = tell.send(());
                 }
             }

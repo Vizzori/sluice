@@ -52,10 +52,9 @@ impl Answer {
 
     pub fn text(&self) -> String {
         let t = String::from_utf8_lossy(&self.body);
-        if t.len() > 600 {
-            format!("{}…", &t[..600])
-        } else {
-            t.into_owned()
+        match t.char_indices().nth(600) {
+            Some((end, _)) => format!("{}…", t.split_at(end).0),
+            None => t.into_owned(),
         }
     }
 

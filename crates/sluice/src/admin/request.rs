@@ -1,17 +1,21 @@
-//! The admin plane's bodies, as `openapi.yaml` has them: read and checked into what the store
-//! holds, and written from it. A field the contract does not have is refused, so that a misspelt
-//! `expiresIn` is an answer and not a default.
+//! The admin plane's request bodies, as `openapi.yaml` has them, read and checked into what the
+//! calls work with. A field the contract does not have is refused, so that a misspelt `expiresIn`
+//! is an answer and not a default.
 
 use rust_decimal::Decimal;
 use serde::{Deserialize, de::IgnoredAny};
-use serde_json::{Value, json};
+use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
     config::CoreConfig,
-    http::{Code, Refusal},
+    kernel::ids::{AttemptId, MAX_ATTEMPT_ID_BYTES, TeamId},
+    net::http::{Code, Refusal},
     prices::PriceTable,
-    store::{Attempt, Limits, Registration, Team, TeamNow},
+    store::{
+        attempts::Registration,
+        teams::{Limits, Team},
+    },
 };
 
 /// The default and the longest lifetime of an unused ticket (OQ-21).
@@ -20,8 +24,6 @@ const MAX_TICKET_SECONDS: i64 = 900;
 /// The longest waiting time of a registration: a hundred years, which the store can add to any
 /// date it will see. The contract sets no limit.
 const MAX_RESERVED_SECONDS: i64 = 36_525 * 86_400;
-/// The longest attempt identifier the store indexes. The contract sets no limit.
-const MAX_ATTEMPT_ID_BYTES: usize = 1024;
 
 fn refused(message: impl Into<String>) -> Refusal {
     Refusal::new(Code::RequestRefused, message)
@@ -76,6 +78,24 @@ struct TicketBody {
     edge: Option<String>,
 }
 
+/// A registration plow asks for. Its team is what was sent, and may be no identifier at all:
+/// that is an unknown team, and only for an attempt that is not registered yet.
+#[derive(Debug, PartialEq)]
+pub struct RegistrationRequest {
+    pub team_id: String,
+    pub budget: Decimal,
+    pub reserved_for_seconds: i64,
+}
+
+impl RegistrationRequest {
+    /// Whether `held` is what is asked for, which makes the request a repeated one.
+    pub fn is_for(&self, held: &Registration) -> bool {
+        self.team_id == held.team_id.as_str()
+            && self.budget == held.budget
+            && self.reserved_for_seconds == held.reserved_for_seconds
+    }
+}
+
 /// A ticket plow asks for.
 #[derive(Debug, PartialEq)]
 pub struct TicketRequest {
@@ -104,21 +124,32 @@ fn amount(money: &MoneyBody, field: &str, currency: &str) -> Result<Decimal, Ref
             money.amount
         )));
     }
-    Decimal::from_str_exact(&money.amount)
-        .map_err(|_| refused(format!("{field} has more digits than sluice keeps exactly")))
+    Decimal::from_str_exact(&money.amount).map_err(|e| {
+        refused(format!(
+            "{field} has more digits than sluice keeps exactly: {e}"
+        ))
+    })
 }
 
-/// Whether `id` is an identifier the contract allows a team to have.
-pub fn is_team_id(id: &str) -> bool {
-    let allowed = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-    id.len() <= 63
-        && id.bytes().next().is_some_and(allowed)
-        && id.bytes().all(|b| allowed(b) || b == b'-')
+/// The identifier of an attempt to register.
+pub fn new_attempt_id(raw: &str) -> Result<AttemptId, Refusal> {
+    AttemptId::parse(raw).ok_or_else(|| {
+        refused(format!(
+            "an attempt's identifier is at most {MAX_ATTEMPT_ID_BYTES} bytes, with no control character"
+        ))
+    })
 }
 
-/// Whether `id` is an identifier the store can hold for an attempt.
-pub fn is_attempt_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= MAX_ATTEMPT_ID_BYTES && !id.contains(char::is_control)
+/// The identifier of an attempt that should be registered. Text that is no identifier cannot be.
+pub fn known_attempt_id(raw: &str) -> Result<AttemptId, Refusal> {
+    AttemptId::parse(raw).ok_or_else(|| attempt_unknown(raw))
+}
+
+pub fn attempt_unknown(id: &str) -> Refusal {
+    Refusal::new(
+        Code::AttemptUnknown,
+        format!("sluice has not registered the attempt {id:?}"),
+    )
 }
 
 pub fn team(
@@ -127,11 +158,11 @@ pub fn team(
     config: &CoreConfig,
     prices: &PriceTable,
 ) -> Result<Team, Refusal> {
-    if !is_team_id(id) {
-        return Err(refused(
+    let team_id = TeamId::parse(id).ok_or_else(|| {
+        refused(
             "a team's identifier is 1 to 63 lower-case letters, digits and hyphens, and starts with no hyphen",
-        ));
-    }
+        )
+    })?;
     let asked: TeamBody = body(request)?;
     if asked.team_id.is_some_and(|t| t != id) {
         return Err(refused("teamId is not the team the path names"));
@@ -177,7 +208,7 @@ pub fn team(
     }
     let currency = &prices.currency;
     Ok(Team {
-        id: id.to_string(),
+        id: team_id,
         budget: amount(&asked.budget, "budget", currency)?,
         models,
         limits: Limits {
@@ -191,12 +222,7 @@ pub fn team(
     })
 }
 
-pub fn registration(id: &str, request: &Value, currency: &str) -> Result<Registration, Refusal> {
-    if !is_attempt_id(id) {
-        return Err(refused(format!(
-            "an attempt's identifier is at most {MAX_ATTEMPT_ID_BYTES} bytes, with no control character"
-        )));
-    }
+pub fn registration(request: &Value, currency: &str) -> Result<RegistrationRequest, Refusal> {
     let asked: RegistrationBody = body(request)?;
     let reserved_for_seconds = duration_seconds(&asked.reserved_for)
         .filter(|s| *s <= MAX_RESERVED_SECONDS)
@@ -207,14 +233,14 @@ pub fn registration(id: &str, request: &Value, currency: &str) -> Result<Registr
                 asked.reserved_for
             ))
         })?;
-    Ok(Registration {
+    Ok(RegistrationRequest {
         team_id: asked.team_id,
         budget: amount(&asked.budget, "budget", currency)?,
         reserved_for_seconds,
     })
 }
 
-pub fn ticket_request(request: &Value, config: &CoreConfig) -> Result<TicketRequest, Refusal> {
+pub fn ticket(request: &Value, config: &CoreConfig) -> Result<TicketRequest, Refusal> {
     let asked: TicketBody = body(request)?;
     let lives_seconds = asked.expires_in.unwrap_or(TICKET_SECONDS);
     if !(1..=MAX_TICKET_SECONDS).contains(&lives_seconds) {
@@ -223,7 +249,7 @@ pub fn ticket_request(request: &Value, config: &CoreConfig) -> Result<TicketRequ
         )));
     }
     let key_lapses_at = OffsetDateTime::parse(&asked.key_expires_at, &Rfc3339)
-        .map_err(|_| refused("keyExpiresAt is no RFC 3339 date and time"))?;
+        .map_err(|e| refused(format!("keyExpiresAt is no RFC 3339 date and time: {e}")))?;
     let mut edges = config.attempt_edges.keys();
     let edge = match (asked.edge, edges.next(), edges.next()) {
         (Some(edge), ..) if config.attempt_edges.contains_key(&edge) => edge,
@@ -264,73 +290,28 @@ fn duration_seconds(text: &str) -> Option<i64> {
         // Each unit at most once, the larger first.
         let mut units = units.iter();
         while !part.is_empty() {
-            let end = part.find(|c: char| !c.is_ascii_digit())?;
-            let count: i64 = part[..end].parse().ok()?;
-            let unit = part[end..].chars().next()?;
+            let digits = part.find(|c: char| !c.is_ascii_digit())?;
+            let (count, rest) = part.split_at_checked(digits)?;
+            let count: i64 = count.parse().ok()?;
+            let mut rest = rest.chars();
+            let unit = rest.next()?;
             let (_, seconds) = units.find(|(u, _)| *u == unit)?;
             total = total.checked_add(count.checked_mul(*seconds)?)?;
-            part = &part[end + unit.len_utf8()..];
+            part = rest.as_str();
         }
     }
     (total > 0).then_some(total)
 }
 
-pub fn rfc3339(time: OffsetDateTime) -> Value {
-    time.format(&Rfc3339).ok().into()
-}
-
-fn money(amount: Decimal, currency: &str) -> Value {
-    json!({"amount": amount.to_string(), "currency": currency})
-}
-
-/// The contract's `Team`.
-pub fn team_view(now: &TeamNow, currency: &str) -> Value {
-    let t = &now.team;
-    json!({
-        "teamId": t.id,
-        "budget": money(t.budget, currency),
-        "models": t.models,
-        "limits": {
-            "concurrencyPerKey": t.limits.concurrency_per_key,
-            "tokensPerMinute": t.limits.tokens_per_minute,
-            "requestsPerMinute": t.limits.requests_per_minute,
-            "maxTokens": t.limits.max_tokens,
-            "attemptBudget": money(t.limits.attempt_budget, currency),
-        },
-        "providerKeyRef": t.provider_key_ref,
-        "spent": money(now.spent, currency),
-    })
-}
-
-/// The contract's `AttemptSpend`.
-pub fn attempt_view(a: &Attempt, currency: &str) -> Value {
-    let mut view = json!({
-        "attemptId": a.id,
-        "teamId": a.registration.team_id,
-        "state": a.state().as_str(),
-        "budget": money(a.registration.budget, currency),
-        "spent": money(a.spent, currency),
-        // No request can be in flight yet: nothing sends one.
-        "reserved": money(Decimal::ZERO, currency),
-        "final": a.is_closed(),
-        "requests": a.requests,
-        "tokens": {
-            "input": a.tokens.input,
-            "output": a.tokens.output,
-            "cacheRead": a.tokens.cache_read,
-            "cacheWrite": a.tokens.cache_write,
-        },
-    });
-    if let Some(t) = a.expires_at() {
-        view["expiresAt"] = rfc3339(t);
-    }
-    view
-}
-
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
-    use crate::store::tests::attempt_at;
+    use crate::{
+        admin::view::team_view,
+        store::{attempts::tests::attempt_at, teams::TeamNow},
+    };
 
     fn config(edges: &str) -> CoreConfig {
         let text = format!(
@@ -422,28 +403,6 @@ mod tests {
     }
 
     #[test]
-    fn team_identifiers_are_the_contracts() {
-        let longest = "a".repeat(63);
-        for id in ["a", "0", "team-a", "a-", &longest] {
-            assert!(is_team_id(id), "{id:?}");
-        }
-        let too_long = "a".repeat(64);
-        for id in ["", "-a", "Team", "a_b", "a/b", "é", &too_long] {
-            assert!(!is_team_id(id), "{id:?}");
-        }
-    }
-
-    #[test]
-    fn attempt_identifiers_are_what_the_store_can_hold() {
-        for id in ["1", "plow/42 é", &"a".repeat(MAX_ATTEMPT_ID_BYTES)] {
-            assert!(is_attempt_id(id), "{id:?}");
-        }
-        for id in ["", "a\0b", "a\nb", &"a".repeat(MAX_ATTEMPT_ID_BYTES + 1)] {
-            assert!(!is_attempt_id(id), "{id:?}");
-        }
-    }
-
-    #[test]
     fn amounts_are_kept_exactly_or_refused() {
         let read = |text: &str| {
             let money = MoneyBody {
@@ -521,11 +480,32 @@ mod tests {
                 "teamId": "team-a", "budget": {"amount": amount, "currency": "USD"},
                 "reservedFor": reserved_for, "reference": reference,
             });
-            registration("att-1", &body, "USD").expect("a registration")
+            registration(&body, "USD").expect("a registration")
         };
         assert_eq!(read("1", "PT60M", "x"), read("1.00", "PT1H", "y"));
         assert_ne!(read("1", "PT60M", "x"), read("1", "PT61M", "x"));
         assert_ne!(read("1", "PT60M", "x"), read("1.01", "PT60M", "x"));
+    }
+
+    #[test]
+    fn a_repeated_registration_is_told_from_another_one() {
+        let held = attempt_at(0).registration;
+        let read = |team: &str, amount: &str, reserved_for: &str| {
+            let body = json!({
+                "teamId": team, "budget": {"amount": amount, "currency": "USD"},
+                "reservedFor": reserved_for,
+            });
+            registration(&body, "USD").expect("a registration")
+        };
+        assert!(read("team-a", "1.00", "PT1M").is_for(&held));
+        for other in [
+            read("team-b", "1", "PT1M"),
+            read("no team!", "1", "PT1M"),
+            read("team-a", "2", "PT1M"),
+            read("team-a", "1", "PT2M"),
+        ] {
+            assert!(!other.is_for(&held), "{other:?}");
+        }
     }
 
     #[test]
@@ -536,15 +516,15 @@ mod tests {
                 "reservedFor": reserved_for,
             })
         };
-        assert!(registration("att-1", &body("P36525D"), "USD").is_ok());
-        assert!(registration("att-1", &body("P36526D"), "USD").is_err());
+        assert!(registration(&body("P36525D"), "USD").is_ok());
+        assert!(registration(&body("P36526D"), "USD").is_err());
     }
 
     #[test]
     fn a_ticket_lives_300_seconds_unless_asked_and_never_above_900() {
         let read = |expires_in: Value| {
             let body = json!({"keyExpiresAt": "2026-12-20T12:00:00Z", "expiresIn": expires_in});
-            ticket_request(&body, &one_edge()).map(|t| t.lives_seconds)
+            ticket(&body, &one_edge()).map(|t| t.lives_seconds)
         };
         assert_eq!(read(Value::Null), Ok(300));
         assert_eq!(read(json!(1)), Ok(1));
@@ -558,7 +538,7 @@ mod tests {
     fn a_ticket_names_its_edge_where_there_is_more_than_one() {
         let read = |edge: Value, config: &CoreConfig| {
             let body = json!({"keyExpiresAt": "2026-12-20T12:00:00Z", "edge": edge});
-            ticket_request(&body, config).map(|t| t.edge).ok()
+            ticket(&body, config).map(|t| t.edge).ok()
         };
         let two = config(
             r#"attempt_edges = { edge-1 = { client_cn = "1" }, edge-2 = { client_cn = "2" } }"#,
@@ -573,19 +553,8 @@ mod tests {
     #[test]
     fn a_misspelt_ticket_field_is_refused() {
         let body = json!({"keyExpiresAt": "2026-12-20T12:00:00Z", "expires_in": 5});
-        assert!(ticket_request(&body, &one_edge()).is_err());
+        assert!(ticket(&body, &one_edge()).is_err());
         let body = json!({"keyExpiresAt": "tomorrow"});
-        assert!(ticket_request(&body, &one_edge()).is_err());
-    }
-
-    #[test]
-    fn the_spend_is_final_only_when_the_attempt_is_over() {
-        let open = attempt_view(&attempt_at(59), "USD");
-        assert_eq!(open["final"], json!(false));
-        assert_eq!(open["state"], json!("registered"));
-        assert_eq!(open["expiresAt"], json!("1970-01-01T00:01:00Z"));
-        let lapsed = attempt_view(&attempt_at(60), "USD");
-        assert_eq!(lapsed["final"], json!(true));
-        assert_eq!(lapsed["state"], json!("expired"));
+        assert!(ticket(&body, &one_edge()).is_err());
     }
 }

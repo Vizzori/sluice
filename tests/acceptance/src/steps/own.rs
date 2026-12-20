@@ -13,7 +13,7 @@ use crate::{
     step,
     steps::arch::check_caller_and_time,
     store::PgServer,
-    world::{Kind, SluiceWorld, TeamSpec, dec},
+    world::{Kind, Registration, SluiceWorld, TeamSpec, dec},
 };
 
 #[when(regex = r"^a client with (.+) connects to the (admin listener|core's internal listener)$")]
@@ -152,7 +152,7 @@ async fn admin_log_as_it_was(w: &mut SluiceWorld) -> Result<(), String> {
 async fn registered_then_store_down(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
         let team = w.ensure_team(Kind::Anthropic).await?;
-        w.register("att-held", &team, dec("1"), "PT30M").await?;
+        w.register("att-held", Registration::new(&team, dec("1"), "PT30M")).await?;
         let before = w.spend("att-held").await?;
         w.scratch.insert("held_before".into(), before.raw);
         w.cut_store().await
@@ -286,7 +286,7 @@ async fn room_for_two(w: &mut SluiceWorld) -> Result<(), String> {
 #[given(regex = r"^one attempt of the team is registered$")]
 async fn one_registered(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
-        w.register("att-held", "team-a", dec("1"), "PT30M").await?;
+        w.register("att-held", Registration::new("team-a", dec("1"), "PT30M")).await?;
         let before = w.spend("att-held").await?;
         w.scratch.insert("held_before".into(), before.raw);
         Ok(())

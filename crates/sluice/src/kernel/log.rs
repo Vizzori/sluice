@@ -26,6 +26,10 @@ fn write(level: &str, message: &str, fields: Value) {
     if let Value::Object(fields) = fields {
         line.extend(fields);
     }
-    // A log that cannot be written must not stop the part.
+    #[expect(
+        clippy::let_underscore_must_use,
+        clippy::disallowed_methods,
+        reason = "this is the log, and one that cannot be written must not stop the part"
+    )]
     let _ = writeln!(std::io::stderr().lock(), "{}", Value::Object(line));
 }

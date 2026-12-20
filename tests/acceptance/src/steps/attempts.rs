@@ -14,7 +14,7 @@ use crate::{
     prices::Usage,
     step,
     steps::common::{metered_before_cut, no_key_in_vm},
-    world::{Format, Kind, SluiceWorld, TeamSpec, VM_ADDRESS, dec},
+    world::{Format, Kind, Registration, SluiceWorld, TeamSpec, VM_ADDRESS, VmRequest, dec},
 };
 
 /// A team whose monthly budget and attempt budget are both `budget`.
@@ -39,7 +39,7 @@ async fn room_for_one_more(w: &mut SluiceWorld) -> Result<(), String> {
         spec.budget = dec("2");
         spec.attempt_budget = dec("1");
         w.put_team(spec).await?;
-        w.register("att-first", "team-a", dec("1"), "PT30M").await?;
+        w.register("att-first", Registration::new("team-a", dec("1"), "PT30M")).await?;
         Ok(())
     }
 }
@@ -61,19 +61,14 @@ async fn register_with_budget(w: &mut SluiceWorld) -> Result<(), String> {
     }
 }
 
-fn expect_attempt(
-    a: &Answer,
-    status: u16,
-    state: &str,
-    id: &str,
-    budget: Decimal,
-) -> anyhow::Result<()> {
+/// The answer is the attempt, registered and nothing more.
+fn expect_registered(a: &Answer, status: u16, id: &str, budget: Decimal) -> anyhow::Result<()> {
     a.expect_status(status)?;
     let v = a.json()?;
     let s = crate::answer::Spend::parse(v.clone())?;
     ensure!(
-        s.state == state,
-        "the attempt is {:?}, expected {state:?}",
+        s.state == "registered",
+        "the attempt is {:?}, expected \"registered\"",
         s.state
     );
     ensure!(
@@ -94,7 +89,7 @@ fn expect_attempt(
 async fn answers_201_registered(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
         let id = subject(w)?;
-        expect_attempt(w.last()?, 201, "registered", &id, dec("1"))
+        expect_registered(w.last()?, 201, &id, dec("1"))
     }
 }
 
@@ -109,7 +104,7 @@ async fn whole_budget_less(w: &mut SluiceWorld) -> Result<(), String> {
 async fn attempt_registered(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
         team_of(w, "2").await?;
-        w.register("att-1", "team-a", dec("1"), "PT30M").await?;
+        w.register("att-1", Registration::new("team-a", dec("1"), "PT30M")).await?;
         w.subjects = vec!["att-1".into()];
         Ok(())
     }
@@ -127,7 +122,7 @@ async fn same_registration_again(w: &mut SluiceWorld) -> Result<(), String> {
 
 #[then(regex = r"^sluice answers 200 with the attempt as it stands$")]
 async fn answers_200_as_it_stands(w: &mut SluiceWorld) -> Result<(), String> {
-    step! { expect_attempt(w.last()?, 200, "registered", "att-1", dec("1")) }
+    step! { expect_registered(w.last()?, 200, "att-1", dec("1")) }
 }
 
 #[then(regex = r"^the team's budget holds one reservation for the attempt$")]
@@ -162,7 +157,7 @@ async fn team_not_held(w: &mut SluiceWorld) -> Result<(), String> {
 async fn registered_different_budget(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
         team_of(w, "2").await?;
-        w.register("att-new", "team-a", dec("1"), "PT30M").await?;
+        w.register("att-new", Registration::new("team-a", dec("1"), "PT30M")).await?;
         w.pending_registration = Some(("att-new".into(), SluiceWorld::registration_body("team-a", dec("0.5"), "PT30M")));
         Ok(())
     }
@@ -172,7 +167,7 @@ async fn registered_different_budget(w: &mut SluiceWorld) -> Result<(), String> 
 async fn team_cannot_cover(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
         team_of(w, "1").await?;
-        w.register("att-first", "team-a", dec("1"), "PT30M").await?;
+        w.register("att-first", Registration::new("team-a", dec("1"), "PT30M")).await?;
         w.pending_registration = Some(("att-new".into(), SluiceWorld::registration_body("team-a", dec("1"), "PT30M")));
         Ok(())
     }
@@ -223,7 +218,7 @@ async fn nothing_registered(w: &mut SluiceWorld) -> Result<(), String> {
 async fn registered_no_key(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
         team_of(w, "1").await?;
-        w.register("att-1", "team-a", dec("1"), "PT2S").await?;
+        w.register("att-1", Registration::new("team-a", dec("1"), "PT2S")).await?;
         w.subjects = vec!["att-1".into()];
         Ok(())
     }
@@ -242,7 +237,7 @@ async fn waiting_time_passed(w: &mut SluiceWorld) -> Result<(), String> {
 async fn state_expired(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
         let id = subject(w)?;
-        w.spend_until(&id, 10, "the state expired", |s| s.state == "expired").await?;
+        w.spend_until(&id, 10, |s| s.state == "expired").await.context("the state expired")?;
         Ok(())
     }
 }
@@ -414,7 +409,7 @@ async fn key_expires_passed(w: &mut SluiceWorld) -> Result<(), String> {
 async fn unspent_back(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
         let agent = w.agent.clone().context("no agent")?;
-        let s = w.spend_until(&agent.attempt, 10, "final spend", |s| s.final_).await?;
+        let s = w.spend_until(&agent.attempt, 10, |s| s.final_).await.context("final spend")?;
         if let Some(a) = w.attempts.get_mut(&agent.attempt) { a.holds_reservation = false; }
         // The team's budget less what the key spent is free again.
         let room = w.expected_room("team-a")? - s.spent;
@@ -510,7 +505,7 @@ async fn first_ticket_refused(w: &mut SluiceWorld) -> Result<(), String> {
         let first = w.scratch.get("first_ticket").and_then(Value::as_str).context("no first ticket")?.to_string();
         let body = w.standard_body(Format::Messages).await?;
         w.mark_provider().await;
-        let res = w.vm_send(VM_ADDRESS, Some(&first), reqwest::Method::POST, "/v1/messages", Some(serde_json::to_vec(&body)?), &[]).await?;
+        let res = w.vm_send(VmRequest::messages(VM_ADDRESS, Some(&first), &body)?).await?;
         Answer::read("POST /v1/messages with the first ticket", res).await?.expect_error(401, "key_invalid")?;
         let got = w.provider_received_since_mark().await?;
         ensure!(got.is_empty(), "the provider received a request paid by the voided ticket");
@@ -525,7 +520,7 @@ async fn first_ticket_refused(w: &mut SluiceWorld) -> Result<(), String> {
 async fn ticket_lifetime_passed(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
         team_of(w, "2").await?;
-        w.register("att-1", "team-a", dec("1"), "PT30M").await?;
+        w.register("att-1", Registration::new("team-a", dec("1"), "PT30M")).await?;
         let t = w.ticket("att-1", Duration::from_secs(1800), Some(1)).await?;
         w.agent = Some(crate::world::Agent { attempt: "att-1".into(), ticket: t, source: VM_ADDRESS, kind: Kind::Anthropic });
         w.subjects = vec!["att-1".into()];
@@ -571,7 +566,8 @@ async fn budget_still_reserved(w: &mut SluiceWorld) -> Result<(), String> {
 async fn bare_attempt(w: &mut SluiceWorld, reserved_for: &str) -> anyhow::Result<String> {
     let team = w.ensure_team(Kind::Anthropic).await?;
     let id = w.next_id("att");
-    w.register(&id, &team, dec("0.5"), reserved_for).await?;
+    w.register(&id, Registration::new(&team, dec("0.5"), reserved_for))
+        .await?;
     w.subjects = vec![id.clone()];
     Ok(id)
 }
@@ -630,7 +626,7 @@ async fn attempt_has_key(w: &mut SluiceWorld) -> Result<(), String> {
 async fn registration_lapsed(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
         let id = bare_attempt(w, "PT2S").await?;
-        w.spend_until(&id, 10, "the state expired", |s| s.state == "expired").await?;
+        w.spend_until(&id, 10, |s| s.state == "expired").await.context("the state expired")?;
         Ok(())
     }
 }
@@ -797,7 +793,7 @@ async fn stream_closed(w: &mut SluiceWorld) -> Result<(), String> {
         // Closed, and charged what was metered: the usage its message_start had reported.
         let agent = w.agent.clone().context("no agent")?;
         let metered = metered_before_cut(w, "mock-claude-a", &run.body)?;
-        let s = w.spend_until(&agent.attempt, 10, "the closed stream settled", |s| s.reserved.is_zero()).await?;
+        let s = w.spend_until(&agent.attempt, 10, |s| s.reserved.is_zero()).await.context("the closed stream settled")?;
         ensure!(s.spent == metered, "the closed stream was charged {}, it had metered {metered}", s.spent);
         Ok(())
     }
@@ -816,8 +812,8 @@ async fn next_request_401(w: &mut SluiceWorld) -> Result<(), String> {
 async fn registered_or_ticketed(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
         team_of(w, "2").await?;
-        w.register("att-registered", "team-a", dec("1"), "PT30M").await?;
-        w.register("att-ticketed", "team-a", dec("1"), "PT30M").await?;
+        w.register("att-registered", Registration::new("team-a", dec("1"), "PT30M")).await?;
+        w.register("att-ticketed", Registration::new("team-a", dec("1"), "PT30M")).await?;
         let t = w.ticket("att-ticketed", Duration::from_secs(1800), None).await?;
         w.scratch.insert("unexchanged_ticket".into(), json!(t));
         w.subjects = vec!["att-registered".into(), "att-ticketed".into()];
@@ -833,7 +829,7 @@ async fn ticket_buys_nothing_409(w: &mut SluiceWorld) -> Result<(), String> {
         let t = w.scratch.get("unexchanged_ticket").and_then(Value::as_str).context("no ticket")?.to_string();
         let body = w.standard_body(Format::Messages).await?;
         w.mark_provider().await;
-        let res = w.vm_send(VM_ADDRESS, Some(&t), reqwest::Method::POST, "/v1/messages", Some(serde_json::to_vec(&body)?), &[]).await?;
+        let res = w.vm_send(VmRequest::messages(VM_ADDRESS, Some(&t), &body)?).await?;
         Answer::read("POST /v1/messages with the revoked attempt's ticket", res).await?.expect_error(401, "key_invalid")?;
         ensure!(w.provider_received_since_mark().await?.is_empty(), "the provider received a request");
         for id in w.subjects.clone() {

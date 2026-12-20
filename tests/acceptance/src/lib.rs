@@ -3,6 +3,12 @@
 //! test seams `docs/design/test-seams.md` names), and runs the Gherkin loam generates from
 //! FEAT-0's sluice requirements.
 
+#![expect(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    reason = "a step that panics has failed, which is what it is for"
+)]
+
 pub mod answer;
 pub mod deployment;
 pub mod mock;

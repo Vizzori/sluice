@@ -70,6 +70,7 @@ pub fn runs(name: &str, tags: &[String]) -> bool {
     !(deferred || elsewhere)
 }
 
+#[expect(clippy::print_stdout, reason = "a run says what it leaves out")]
 pub fn print() {
     println!("sluice acceptance suite: scenarios not run here");
     for (id, names, why) in DEFERRED {

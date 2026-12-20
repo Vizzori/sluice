@@ -18,10 +18,22 @@ use tokio::{
 };
 use tokio_postgres::{Client, NoTls};
 
-pub const SLUICE_ROLE: &str = "sluice";
-pub const SLUICE_PASSWORD: &str = "sluice-test-only";
-pub const PLOW_ROLE: &str = "plow";
-pub const PLOW_PASSWORD: &str = "plow-test-only";
+/// A role of the run's Postgres server.
+pub struct Role {
+    name: &'static str,
+    password: &'static str,
+}
+
+/// The role that owns sluice's budget store.
+pub const SLUICE: Role = Role {
+    name: "sluice",
+    password: "sluice-test-only",
+};
+/// plow's role, which has no business in the budget store.
+pub const PLOW: Role = Role {
+    name: "plow",
+    password: "plow-test-only",
+};
 
 /// The Postgres server of the run.
 pub struct PgServer {
@@ -131,7 +143,11 @@ impl PgServer {
 
     async fn prepare_roles(&self) -> Result<()> {
         let c = self.superuser().await?;
-        for (role, password) in [(SLUICE_ROLE, SLUICE_PASSWORD), (PLOW_ROLE, PLOW_PASSWORD)] {
+        for Role {
+            name: role,
+            password,
+        } in [SLUICE, PLOW]
+        {
             let exists = c
                 .query_opt("SELECT 1 FROM pg_roles WHERE rolname = $1", &[&role])
                 .await?
@@ -152,23 +168,24 @@ impl PgServer {
             DB_SEQ.fetch_add(1, Ordering::SeqCst)
         );
         let c = self.superuser().await?;
-        c.batch_execute(&format!("CREATE DATABASE {name} OWNER {SLUICE_ROLE}"))
+        c.batch_execute(&format!("CREATE DATABASE {name} OWNER {}", SLUICE.name))
             .await?;
         Ok(name)
     }
 
-    pub fn url_for(&self, role: &str, password: &str, port: u16, db: &str) -> String {
-        format!("postgres://{role}:{password}@{}:{port}/{db}", self.host)
+    pub fn url_for(&self, role: &Role, port: u16, db: &str) -> String {
+        let Role { name, password } = role;
+        format!("postgres://{name}:{password}@{}:{port}/{db}", self.host)
     }
 
     /// Connect to a scenario's database directly, as plow's role.
     pub async fn connect_as_plow(&self, db: &str) -> Result<Client> {
-        connect(&self.url_for(PLOW_ROLE, PLOW_PASSWORD, self.port, db)).await
+        connect(&self.url_for(&PLOW, self.port, db)).await
     }
 
     /// Connect to a scenario's database directly, as sluice's own role.
     pub async fn connect_as_sluice(&self, db: &str) -> Result<Client> {
-        connect(&self.url_for(SLUICE_ROLE, SLUICE_PASSWORD, self.port, db)).await
+        connect(&self.url_for(&SLUICE, self.port, db)).await
     }
 
     /// Every row of every table in a scenario's database, as text, one line per row.
@@ -199,6 +216,10 @@ impl PgServer {
         if let Some(server) = SERVER.get()
             && let Some(name) = &server.container
         {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a container that stays behind fails no scenario"
+            )]
             let _ = Command::new("docker").args(["rm", "-f", name]).output();
         }
     }
@@ -207,6 +228,10 @@ impl PgServer {
 async fn connect(url: &str) -> Result<Client> {
     let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
     tokio::spawn(async move {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the client the connection belongs to reports its end"
+        )]
         let _ = connection.await;
     });
     Ok(client)
@@ -240,6 +265,10 @@ impl StoreSwitch {
                 let upstream = format!("{upstream_host}:{upstream_port}");
                 let handle = tokio::spawn(async move {
                     if let Ok(mut outbound) = TcpStream::connect(upstream).await {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "cutting the connection is what the switch is for"
+                        )]
                         let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
                     }
                 })

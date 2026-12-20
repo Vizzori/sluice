@@ -18,7 +18,10 @@ use crate::{
         common::{metered_before_cut, no_key_in_vm, spend_unchanged},
         pass_through::agent_stream,
     },
-    world::{Caller, Format, Kind, OTHER_VM_ADDRESS, SluiceWorld, TeamSpec, VM_ADDRESS, dec},
+    world::{
+        Caller, Format, Kind, OTHER_VM_ADDRESS, Registration, SluiceWorld, TeamSpec, VM_ADDRESS,
+        VmRequest, dec,
+    },
 };
 
 fn decimal_at(v: &Value, pointer: &str) -> anyhow::Result<Decimal> {
@@ -113,14 +116,14 @@ async fn agent_with_value_in_header(w: &mut SluiceWorld, value: String) -> Resul
             "a value the agent made up" => Some("sluice-ticket-the-agent-made-up".into()),
             "a ticket that lapsed unused" => {
                 let id = w.next_id("att");
-                w.register(&id, &team, dec("0.5"), "PT30M").await?;
+                w.register(&id, Registration::new(&team, dec("0.5"), "PT30M")).await?;
                 let t = w.ticket(&id, Duration::from_secs(1800), Some(1)).await?;
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 Some(t)
             }
             "a ticket a newer one voided" => {
                 let id = w.next_id("att");
-                w.register(&id, &team, dec("0.5"), "PT30M").await?;
+                w.register(&id, Registration::new(&team, dec("0.5"), "PT30M")).await?;
                 let old = w.ticket(&id, Duration::from_secs(1800), None).await?;
                 w.ticket(&id, Duration::from_secs(1800), None).await?;
                 Some(old)
@@ -143,14 +146,7 @@ async fn send_with_header_value(w: &mut SluiceWorld) -> anyhow::Result<()> {
     let body = w.standard_body(Format::Messages).await?;
     w.mark_provider().await;
     let res = w
-        .vm_send(
-            VM_ADDRESS,
-            value.as_deref(),
-            reqwest::Method::POST,
-            "/v1/messages",
-            Some(serde_json::to_vec(&body)?),
-            &[],
-        )
+        .vm_send(VmRequest::messages(VM_ADDRESS, value.as_deref(), &body)?)
         .await?;
     let a = Answer::read("POST /v1/messages (attempt edge)", res).await?;
     w.set_last(a);
@@ -211,7 +207,7 @@ async fn another_vm_sends(w: &mut SluiceWorld) -> Result<(), String> {
         let body = w.standard_body(Format::Messages).await?;
         w.mark_provider().await;
         let res = w
-            .vm_send(OTHER_VM_ADDRESS, Some(&agent.ticket), reqwest::Method::POST, "/v1/messages", Some(serde_json::to_vec(&body)?), &[])
+            .vm_send(VmRequest::messages(OTHER_VM_ADDRESS, Some(&agent.ticket), &body)?)
             .await?;
         let a = Answer::read("POST /v1/messages from another VM", res).await?;
         w.set_last(a);
@@ -242,7 +238,14 @@ async fn agent_sends_admin_path(w: &mut SluiceWorld) -> Result<(), String> {
         spec.budget = dec("1000000");
         w.mark_provider().await;
         let res = w
-            .vm_send(agent.source, Some(&agent.ticket), reqwest::Method::PUT, "/v1/admin/teams/team-a", Some(serde_json::to_vec(&spec.body())?), &[])
+            .vm_send(VmRequest {
+                source: agent.source,
+                ticket: Some(&agent.ticket),
+                method: reqwest::Method::PUT,
+                path: "/v1/admin/teams/team-a",
+                body: Some(serde_json::to_vec(&spec.body())?),
+                headers: &[],
+            })
             .await?;
         let a = Answer::read("PUT /v1/admin/teams/team-a (attempt edge)", res).await?;
         w.set_last(a);
@@ -257,7 +260,7 @@ async fn core_receives_nothing(w: &mut SluiceWorld) -> Result<(), String> {
         ensure!(got.is_empty(), "the provider received {} request(s)", got.len());
         let before = w.scratch.get("admin_log_len").and_then(Value::as_u64).unwrap_or(0);
         let after = w.dep().await?.ops("admin-log").await?;
-        ensure!(after.len() as u64 == before, "the admin log grew from {before} to {} entries", after.len());
+        ensure!(u64::try_from(after.len())? == before, "the admin log grew from {before} to {} entries", after.len());
         Ok(())
     }
 }
@@ -288,9 +291,9 @@ async fn no_key_for_attempt(w: &mut SluiceWorld) -> Result<(), String> {
 async fn plow_role(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
         let team = w.ensure_team(Kind::Anthropic).await?;
-        w.register("att-held", &team, dec("1"), "PT30M").await?;
+        w.register("att-held", Registration::new(&team, dec("1"), "PT30M")).await?;
         w.subjects = vec!["att-held".into()];
-        w.snapshot_spend().await.ok();
+        w.snapshot_spend().await?;
         let s = w.spend("att-held").await?;
         w.scratch.insert("held_before".into(), s.raw);
         Ok(())
@@ -300,33 +303,34 @@ async fn plow_role(w: &mut SluiceWorld) -> Result<(), String> {
 #[when(regex = r"^it tries to read or change a reservation in sluice's tables$")]
 async fn plow_tries_tables(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
-        let db = w.dep().await?.database.clone();
-        let pg = crate::store::PgServer::get().await?;
-        let plow = pg.connect_as_plow(&db).await?;
-        let tables = plow
-            .query(
-                "SELECT quote_ident(schemaname) || '.' || quote_ident(tablename) FROM pg_catalog.pg_tables \
-                 WHERE schemaname NOT IN ('pg_catalog', 'information_schema')",
-                &[],
-            )
-            .await?;
-        let tables: Vec<String> = tables.iter().map(|r| r.get(0)).collect();
-        let mut outcomes = Vec::new();
-        for t in &tables {
-            for sql in [format!("SELECT * FROM {t} LIMIT 1"), format!("DELETE FROM {t}")] {
-                let r = plow.batch_execute(&format!("BEGIN; {sql}; ROLLBACK;")).await;
-                let _ = plow.batch_execute("ROLLBACK").await;
-                let refused = match &r {
-                    Err(e) => e.code() == Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
-                    Ok(()) => false,
-                };
-                outcomes.push(json!({"sql": sql, "refused": refused}));
+            let db = w.dep().await?.database.clone();
+            let pg = crate::store::PgServer::get().await?;
+            let plow = pg.connect_as_plow(&db).await?;
+            let tables = plow
+                .query(
+                    "SELECT quote_ident(schemaname) || '.' || quote_ident(tablename) FROM pg_catalog.pg_tables \
+                     WHERE schemaname NOT IN ('pg_catalog', 'information_schema')",
+                    &[],
+                )
+                .await?;
+            let tables: Vec<String> = tables.iter().map(|r| r.get(0)).collect();
+            let mut outcomes = Vec::new();
+            for t in &tables {
+                for sql in [format!("SELECT * FROM {t} LIMIT 1"), format!("DELETE FROM {t}")] {
+                    let r = plow.batch_execute(&format!("BEGIN; {sql}; ROLLBACK;")).await;
+    #[expect(clippy::let_underscore_must_use, reason = "it fails only when no transaction is left open")]
+                    let _ = plow.batch_execute("ROLLBACK").await;
+                    let refused = match &r {
+                        Err(e) => e.code() == Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
+                        Ok(()) => false,
+                    };
+                    outcomes.push(json!({"sql": sql, "refused": refused}));
+                }
             }
+            w.scratch.insert("tables".into(), json!(tables));
+            w.scratch.insert("outcomes".into(), json!(outcomes));
+            Ok(())
         }
-        w.scratch.insert("tables".into(), json!(tables));
-        w.scratch.insert("outcomes".into(), json!(outcomes));
-        Ok(())
-    }
 }
 
 #[then(regex = r"^the database refuses it$")]
@@ -439,16 +443,17 @@ async fn stream_in_flight_held(w: &mut SluiceWorld) -> Result<(), String> {
 #[when(regex = r"^the core process is killed and restarted$")]
 async fn core_killed(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
-        let dep = w.dep().await?;
-        dep.kill(PartName::Core).await?;
-        dep.spawn(PartName::Core).await?;
-        // The client's stream ends with the core; the mock keeps nothing open.
-        if let Some(h) = w.held.pop() {
-            if let Some(s) = &h.script { w.mock().await?.release(s).await?; }
-            let _ = tokio::time::timeout(Duration::from_secs(10), h.task).await;
+            let dep = w.dep().await?;
+            dep.kill(PartName::Core).await?;
+            dep.spawn(PartName::Core).await?;
+            // The client's stream ends with the core; the mock keeps nothing open.
+            if let Some(h) = w.held.pop() {
+                if let Some(s) = &h.script { w.mock().await?.release(s).await?; }
+    #[expect(clippy::let_underscore_must_use, reason = "however the client's stream ended, the core was killed under it")]
+                let _ = tokio::time::timeout(Duration::from_secs(10), h.task).await;
+            }
+            Ok(())
         }
-        Ok(())
-    }
 }
 
 #[then(regex = r"^the key's concurrency lease is free again$")]
@@ -470,7 +475,7 @@ async fn money_stays_reserved(w: &mut SluiceWorld) -> Result<(), String> {
         let reserved: Decimal = w.scratch.get("reserved_after_restart").and_then(Value::as_str).context("no reading")?.parse()?;
         ensure!(reserved > Decimal::ZERO, "nothing was reserved right after the restart");
         let agent = w.agent.clone().context("no agent")?;
-        let s = w.spend_until(&agent.attempt, SWEEP_AFTER_SECONDS * 3 + 10, "the sweep releasing the cut request", |s| s.reserved.is_zero()).await?;
+        let s = w.spend_until(&agent.attempt, SWEEP_AFTER_SECONDS * 3 + 10, |s| s.reserved.is_zero()).await.context("the sweep releasing the cut request")?;
         w.scratch.insert("spent_after_sweep".into(), json!(s.spent.to_string()));
         Ok(())
     }
@@ -651,7 +656,7 @@ async fn not_reach_admin(w: &mut SluiceWorld) -> Result<(), String> {
         w.last()?.expect_error(404, "route_unknown")?;
         let before = w.scratch.get("admin_log_len").and_then(Value::as_u64).unwrap_or(0);
         let after = w.dep().await?.ops("admin-log").await?;
-        ensure!(after.len() as u64 == before, "the admin log grew from {before} to {} entries", after.len());
+        ensure!(u64::try_from(after.len())? == before, "the admin log grew from {before} to {} entries", after.len());
         Ok(())
     }
 }
@@ -668,8 +673,8 @@ async fn team_unchanged(w: &mut SluiceWorld) -> Result<(), String> {
 }
 
 /// The admin log entry of the call that `pred` picks.
-async fn admin_entry(
-    w: &mut SluiceWorld,
+fn admin_entry(
+    w: &SluiceWorld,
     what: &str,
     pred: impl Fn(&Value) -> bool,
 ) -> anyhow::Result<Value> {
@@ -733,7 +738,7 @@ async fn log_team_change(w: &mut SluiceWorld) -> Result<(), String> {
         let e = admin_entry(w, "putTeam of team-a to 20", |r| {
             r.get("operation").and_then(Value::as_str) == Some("putTeam")
                 && r.pointer("/after/budget/amount").and_then(Value::as_str).and_then(|s| s.parse::<Decimal>().ok()) == Some(dec("20"))
-        }).await?;
+        })?;
         check_caller_and_time(&e)?;
         let before = e.pointer("/before/budget/amount").and_then(Value::as_str).context("no budget before")?;
         ensure!(before.parse::<Decimal>()? == dec("10"), "the budget before is {before}");
@@ -761,7 +766,7 @@ async fn log_registration(w: &mut SluiceWorld) -> Result<(), String> {
         let e = admin_entry(w, "registerAttempt of att-logged", |r| {
             r.get("operation").and_then(Value::as_str) == Some("registerAttempt")
                 && r.to_string().contains("att-logged")
-        }).await?;
+        })?;
         check_caller_and_time(&e)?;
         let text = e.to_string();
         ensure!(text.contains("plow-task-42/attempt-1"), "the entry does not hold the reference: {e}");
@@ -828,11 +833,7 @@ async fn core_settles(w: &mut SluiceWorld) -> Result<(), String> {
         w.mark_provider().await;
         let dep = w.dep().await?;
         let client = dep.vm_client(agent.source)?;
-        let mut req = client.post(format!("{}{}", dep.attempt_edge_base(), format.path())).json(&body);
-        req = match format {
-            Format::Messages => req.header("x-api-key", &agent.ticket).header("anthropic-version", "2023-06-01"),
-            _ => req.bearer_auth(&agent.ticket),
-        };
+        let req = format.sign(client.post(format!("{}{}", dep.attempt_edge_base(), format.path())).json(&body), &agent.ticket);
         let task = tokio::spawn(async move { req.send().await });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while mock.requests().await?.iter().skip(before).filter(|r| r.is_inference()).count() == 0 {
@@ -845,7 +846,7 @@ async fn core_settles(w: &mut SluiceWorld) -> Result<(), String> {
         let res = task.await??;
         let a = Answer::read(format!("POST {}", format.path()), res).await?;
         w.set_last(a);
-        w.spend_until(&agent.attempt, 10, "the request settled", |s| s.reserved.is_zero()).await?;
+        w.spend_until(&agent.attempt, 10, |s| s.reserved.is_zero()).await.context("the request settled")?;
         Ok(())
     }
 }
@@ -1087,7 +1088,7 @@ async fn replay_broken(w: &mut SluiceWorld) -> Result<(), String> {
 async fn same_rule_every_run(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
         let agent = w.agent.clone().context("no agent")?;
-        w.spend_until(&agent.attempt, SWEEP_AFTER_SECONDS * 3 + 10, "all three runs settled", |s| s.reserved.is_zero() && s.requests == 3).await?;
+        w.spend_until(&agent.attempt, SWEEP_AFTER_SECONDS * 3 + 10, |s| s.reserved.is_zero() && s.requests == 3).await.context("all three runs settled")?;
         let rows = request_log(w).await?;
         ensure!(rows.len() == 3, "the request log holds {} rows for 3 runs", rows.len());
         let costs: Vec<Decimal> = rows.iter().map(|r| decimal_at(r, "/cost/amount")).collect::<anyhow::Result<_>>()?;
@@ -1141,7 +1142,7 @@ async fn runs_against_mock(w: &mut SluiceWorld) -> Result<(), String> {
                     w.agent_send(format.path(), &body).await?
                 };
                 a.expect_status(200)?;
-                let s = w.spend_until(&agent.attempt, 10, "the request settled", |s| s.requests == n && s.reserved.is_zero()).await?;
+                let s = w.spend_until(&agent.attempt, 10, |s| s.requests == n && s.reserved.is_zero()).await.context("the request settled")?;
                 let sent = w.provider_received_since_mark().await?.into_iter().find(|r| r.is_inference()).context("the provider received no model request")?;
                 let answer = w.mock().await?.answers().await?.into_iter().find(|x| x.request_seq == sent.seq).context("the mock recorded no answer")?;
                 passed.push(json!({
@@ -1161,7 +1162,7 @@ async fn runs_against_mock(w: &mut SluiceWorld) -> Result<(), String> {
         w.mark_provider().await;
         let reg = w.register_raw("att-during-outage", SluiceWorld::registration_body("team-a", dec("0.5"), "PT30M")).await?;
         let body = w.standard_body(Format::Messages).await?;
-        let res = w.vm_send(spare.source, Some(&spare.ticket), reqwest::Method::POST, "/v1/messages", Some(serde_json::to_vec(&body)?), &[]).await?;
+        let res = w.vm_send(VmRequest::messages(spare.source, Some(&spare.ticket), &body)?).await?;
         let first = Answer::read("POST /v1/messages during the outage", res).await?;
         w.scratch.insert("outage".into(), json!({"registration": reg.status, "request": first.status, "request_body": first.text()}));
         w.answers = vec![reg, first];

@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::{
     answer::{Answer, Spend, sse_events},
     prices::Usage,
-    world::{Format, SluiceWorld, dec},
+    world::{Format, Registration, SluiceWorld, dec},
 };
 
 /// Run a step body written against `anyhow`, and fail the step with the whole error chain.
@@ -35,7 +35,7 @@ async fn store_unreachable(w: &mut SluiceWorld) -> Result<(), String> {
         }
         let team = w.attempts.get(&agent.attempt).map(|a| a.team.clone()).context("agent team")?;
         let spare = w.next_id("att-spare");
-        w.register(&spare, &team, dec("0.5"), "PT30M").await?;
+        w.register(&spare, Registration::new(&team, dec("0.5"), "PT30M")).await?;
         w.subjects = vec![spare];
         w.cut_store().await?;
         Ok(())

@@ -92,36 +92,38 @@ enum Role {
     Client,
 }
 
-fn leaf(
-    dir: &Path,
-    file: &str,
-    common_name: &str,
-    role: Role,
-    issuer: &Issuer<'_, &KeyPair>,
-) -> Result<Pem> {
-    let mut params = CertificateParams::new(vec!["localhost".to_string()])?;
-    params
-        .subject_alt_names
-        .push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-    params
-        .distinguished_name
-        .push(DnType::CommonName, common_name);
-    params.is_ca = IsCa::ExplicitNoCa;
-    params.key_usages = vec![
-        KeyUsagePurpose::DigitalSignature,
-        KeyUsagePurpose::KeyEncipherment,
-    ];
-    params.extended_key_usages = match role {
-        Role::Server => vec![ExtendedKeyUsagePurpose::ServerAuth],
-        Role::Client => vec![ExtendedKeyUsagePurpose::ClientAuth],
-    };
-    // Between 24 and 72 hours, as SLUICE-ARCH-KEYS-IN-CORE asks of every certificate between
-    // sluice's parts and of the admin client certificate.
-    params.not_before = OffsetDateTime::now_utc() - Duration::hours(1);
-    params.not_after = OffsetDateTime::now_utc() + Duration::hours(47);
-    let key = KeyPair::generate()?;
-    let cert = params.signed_by(&key, issuer)?;
-    write(dir, file, cert.pem(), key.serialize_pem())
+/// A certificate authority, and the directory its certificates are written to.
+struct Authority<'a> {
+    dir: &'a Path,
+    issuer: Issuer<'a, &'a KeyPair>,
+}
+
+impl Authority<'_> {
+    fn leaf(&self, file: &str, common_name: &str, role: Role) -> Result<Pem> {
+        let mut params = CertificateParams::new(vec!["localhost".to_string()])?;
+        params
+            .subject_alt_names
+            .push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        params
+            .distinguished_name
+            .push(DnType::CommonName, common_name);
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.key_usages = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::KeyEncipherment,
+        ];
+        params.extended_key_usages = match role {
+            Role::Server => vec![ExtendedKeyUsagePurpose::ServerAuth],
+            Role::Client => vec![ExtendedKeyUsagePurpose::ClientAuth],
+        };
+        // Between 24 and 72 hours, as SLUICE-ARCH-KEYS-IN-CORE asks of every certificate between
+        // sluice's parts and of the admin client certificate.
+        params.not_before = OffsetDateTime::now_utc() - Duration::hours(1);
+        params.not_after = OffsetDateTime::now_utc() + Duration::hours(47);
+        let key = KeyPair::generate()?;
+        let cert = params.signed_by(&key, &self.issuer)?;
+        write(self.dir, file, cert.pem(), key.serialize_pem())
+    }
 }
 
 impl Pki {
@@ -129,52 +131,44 @@ impl Pki {
         std::fs::create_dir_all(dir)?;
         let (root, root_params, root_key) = ca(dir, "sluice-test-root")?;
         let (foreign_root, foreign_params, foreign_key) = ca(dir, "foreign-test-root")?;
-        let issuer = Issuer::from_params(&root_params, &root_key);
-        let foreign = Issuer::from_params(&foreign_params, &foreign_key);
+        let sluice = Authority {
+            dir,
+            issuer: Issuer::from_params(&root_params, &root_key),
+        };
+        let foreign = Authority {
+            dir,
+            issuer: Issuer::from_params(&foreign_params, &foreign_key),
+        };
         Ok(Self {
-            core_admin_server: leaf(
-                dir,
-                "core-admin",
-                "sluice-core-admin",
-                Role::Server,
-                &issuer,
-            )?,
-            core_internal_server: leaf(dir, "core-internal", "sluice-core", Role::Server, &issuer)?,
-            broker_server: leaf(dir, "broker", "sluice-broker", Role::Server, &issuer)?,
-            attempt_edge_server: leaf(
-                dir,
+            core_admin_server: sluice.leaf("core-admin", "sluice-core-admin", Role::Server)?,
+            core_internal_server: sluice.leaf("core-internal", "sluice-core", Role::Server)?,
+            broker_server: sluice.leaf("broker", "sluice-broker", Role::Server)?,
+            attempt_edge_server: sluice.leaf(
                 "attempt-edge-server",
                 "sluice-attempt-edge",
                 Role::Server,
-                &issuer,
             )?,
-            trusted_edge_server: leaf(
-                dir,
+            trusted_edge_server: sluice.leaf(
                 "trusted-edge-server",
                 "sluice-trusted-edge",
                 Role::Server,
-                &issuer,
             )?,
-            admin_client: leaf(dir, "plow-admin", "plow-admin", Role::Client, &issuer)?,
-            attempt_edge_client: leaf(
-                dir,
+            admin_client: sluice.leaf("plow-admin", "plow-admin", Role::Client)?,
+            attempt_edge_client: sluice.leaf(
                 "attempt-edge-client",
                 &format!("attempt-edge:{ATTEMPT_EDGE_NAME}"),
                 Role::Client,
-                &issuer,
             )?,
-            broker_client: leaf(dir, "broker-client", "sluice-broker", Role::Client, &issuer)?,
-            trusted_edge_client: leaf(
-                dir,
+            broker_client: sluice.leaf("broker-client", "sluice-broker", Role::Client)?,
+            trusted_edge_client: sluice.leaf(
                 "trusted-edge-client",
                 "trusted-edge",
                 Role::Client,
-                &issuer,
             )?,
-            plow_core_client: leaf(dir, "plow-core", "plow-core", Role::Client, &issuer)?,
-            plumb_review_client: leaf(dir, "plumb-review", "plumb-review", Role::Client, &issuer)?,
-            trusted_repo_client: leaf(dir, "trusted-repo", "trusted-repo", Role::Client, &issuer)?,
-            foreign_client: leaf(dir, "foreign-client", "plow-core", Role::Client, &foreign)?,
+            plow_core_client: sluice.leaf("plow-core", "plow-core", Role::Client)?,
+            plumb_review_client: sluice.leaf("plumb-review", "plumb-review", Role::Client)?,
+            trusted_repo_client: sluice.leaf("trusted-repo", "trusted-repo", Role::Client)?,
+            foreign_client: foreign.leaf("foreign-client", "plow-core", Role::Client)?,
             root,
             foreign_root,
         })

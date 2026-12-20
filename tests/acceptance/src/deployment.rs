@@ -21,7 +21,7 @@ use tokio::{
 
 use crate::{
     pki::{ATTEMPT_EDGE_NAME, Pem, Pki},
-    store::{PgServer, SLUICE_PASSWORD, SLUICE_ROLE, StoreSwitch},
+    store::{PgServer, SLUICE, StoreSwitch},
 };
 
 /// The largest request body this test deployment allows (OQ-33 lets a deployment set it).
@@ -127,7 +127,7 @@ fn free_port() -> Result<u16> {
     static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
     let mut given = GIVEN
         .lock()
-        .map_err(|_| anyhow::anyhow!("port registry poisoned"))?;
+        .map_err(|e| anyhow::anyhow!("the port registry: {e}"))?;
     for _ in 0..100 {
         let l = std::net::TcpListener::bind("127.0.0.1:0")?;
         let port = l.local_addr()?.port();
@@ -168,7 +168,7 @@ impl Deployment {
             std::fs::write(secrets.join(name), &value)?;
             provider_keys.insert((*name).to_string(), value);
         }
-        let store_url = pg.url_for(SLUICE_ROLE, SLUICE_PASSWORD, store.port, &database);
+        let store_url = pg.url_for(&SLUICE, store.port, &database);
         let mut d = Self {
             dir,
             pki,
@@ -407,13 +407,17 @@ callers = ["plow-core", "plumb-review", "trusted-repo"]
             && let Some(mut child) = p.child.take()
         {
             child.kill().await?;
-            let _ = child.wait().await;
+            child.wait().await?;
         }
         Ok(())
     }
 
     /// Stop every part as a deployment does, with SIGTERM, and wait for it to exit. A part that
     /// exits by itself also writes its coverage counters; one that is killed loses them.
+    #[expect(
+        clippy::print_stderr,
+        reason = "a part that does not stop is worth telling whoever runs the suite"
+    )]
     pub async fn stop(&mut self) {
         let mut stopping = Vec::new();
         for (name, part) in &mut self.parts {
@@ -425,6 +429,10 @@ callers = ["plow-core", "plumb-review", "trusted-repo"]
                 .and_then(|id| i32::try_from(id).ok())
                 .and_then(rustix::process::Pid::from_raw);
             if let Some(pid) = pid {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "a part that is gone already needs no signal"
+                )]
                 let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
             }
             stopping.push((*name, child));
@@ -439,6 +447,10 @@ callers = ["plow-core", "plumb-review", "trusted-repo"]
                     name.subcommand(),
                     STOP_WITHIN.as_secs()
                 );
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "what is left is to leave it to the end of the run"
+                )]
                 let _ = child.kill().await;
             }
         }

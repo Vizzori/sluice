@@ -2312,6 +2312,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "percent-encoding",
+ "proc-macro2",
  "rust_decimal",
  "rustls",
  "rustls-pemfile",

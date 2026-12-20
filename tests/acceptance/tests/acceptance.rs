@@ -9,6 +9,14 @@
 //! `SLUICE_ACCEPTANCE_CONCURRENCY` (scenarios at once, default 4), `SLUICE_FEATURES` (another
 //! feature file or directory, to run a subset).
 
+#![expect(
+    clippy::disallowed_methods,
+    clippy::expect_used,
+    clippy::print_stderr,
+    clippy::print_stdout,
+    reason = "the suite's entry point: it speaks to whoever ran it, and stops when it cannot start"
+)]
+
 use std::{fs::File, path::PathBuf};
 
 use cucumber::{World as _, WriterExt as _, writer, writer::Stats as _};
@@ -17,6 +25,10 @@ use sluice_acceptance::{SluiceWorld, deployment::workspace_root, scope, store::P
 
 #[tokio::main]
 async fn main() {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "it fails only when a provider is installed already"
+    )]
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let features = std::env::var("SLUICE_FEATURES")
         .map(PathBuf::from)

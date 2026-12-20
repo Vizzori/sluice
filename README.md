@@ -23,7 +23,10 @@ cargo build -p sluice
 cargo test -p sluice-acceptance --test acceptance         # reports: target/acceptance/report.{xml,json}
 ```
 
-The quality gate (`.github/workflows/ci.yml`): `cargo fmt --check`, `cargo clippy --all-targets
--- -D warnings`, unit tests, a check that the committed Gherkin is what loam generates, the
-acceptance suite with its JUnit report, and line coverage of at least 80 % once the suite is
-green.
+## Changing it
+
+[AGENTS.md](AGENTS.md) says how to work here and [docs/CODE-STYLE.md](docs/CODE-STYLE.md) has the
+rules the code keeps. `bash scripts/gate.sh` runs what CI runs: formatting, clippy, the unit tests
+with the check of the code's limits and layers, and the acceptance suite. CI also checks that the
+committed Gherkin is what loam generates and, once the suite is green, that the tests cover at
+least 80 % of sluice's lines.
