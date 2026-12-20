@@ -112,9 +112,13 @@ async fn responses_stream_request(w: &mut SluiceWorld) -> Result<(), String> {
 #[when(regex = r"^the provider streams its answer$")]
 async fn provider_streams(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
+        // The provider holds its stream after the first event until the client has read it, so a
+        // gateway that collects the stream before it answers does not pass.
         let body = w.pending_body.clone().context("no request prepared")?;
-        let a = w.agent_send(Format::Responses.path(), &body).await?;
-        w.set_last(a);
+        w.start_held(Format::Responses, true, Some(body)).await?;
+        let run = w.release_all().await?.pop().context("no stream was sent")?;
+        ensure!(!run.cut, "the stream was cut before its end");
+        w.set_last(run.into_answer("stream /v1/responses (attempt edge)"));
         Ok(())
     }
 }
@@ -204,8 +208,10 @@ async fn provider_receives_beta(w: &mut SluiceWorld) -> Result<(), String> {
 #[given(regex = r"^a Chat Completions request whose reservation has been made$")]
 async fn chat_request_reserved(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
-        w.new_agent(Kind::OpenAi, dec("1"), Duration::from_secs(1800)).await?;
-        w.snapshot_spend().await?;
+        let agent = w.new_agent(Kind::OpenAi, dec("1"), Duration::from_secs(1800)).await?;
+        w.start_held(Format::Chat, false, None).await?;
+        let s = w.spend(&agent.attempt).await?;
+        ensure!(s.reserved > rust_decimal::Decimal::ZERO, "nothing is reserved while the provider holds its answer");
         Ok(())
     }
 }
@@ -214,6 +220,14 @@ async fn chat_request_reserved(w: &mut SluiceWorld) -> Result<(), String> {
 async fn provider_unreachable(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
         w.dep().await?.kill(PartName::Mock).await?;
+        // The request in flight: the provider fails before it answers.
+        let held = w.held.pop().context("no request in flight")?;
+        let run = tokio::time::timeout(Duration::from_secs(20), held.task)
+            .await
+            .context("the request in flight got no answer within 20 s of the provider's failure")???;
+        run.into_answer("POST /v1/chat/completions (in flight when the provider failed)")
+            .expect_error(502, "provider_error")?;
+        // The next one: the provider cannot be reached at all.
         let body = w.standard_body(Format::Chat).await?;
         let a = w.agent_send(Format::Chat.path(), &body).await?;
         w.set_last(a);
@@ -257,7 +271,7 @@ async fn key_of_two_model_team(w: &mut SluiceWorld) -> Result<(), String> {
 /// A body of `format` that breaks the rule named in the scenario's words.
 fn breaking_body(format: Format, model: &str, breaks: &str) -> anyhow::Result<Value> {
     let mut b = format.body(model);
-    match breaks.trim().trim_matches('`') {
+    match breaks.trim() {
         "carries a top-level field `api_base`" => {
             b["api_base"] = json!("https://example.invalid/");
         }
@@ -444,11 +458,7 @@ pub async fn agent_stream(
             .header("anthropic-version", "2023-06-01"),
         _ => req.bearer_auth(&agent.ticket),
     };
-    let run = read_run(req).await?;
-    Ok(Answer {
-        what: format!("stream {}", format.path()),
-        status: run.status,
-        headers: run.headers,
-        body: run.body,
-    })
+    Ok(read_run(req)
+        .await?
+        .into_answer(format!("stream {}", format.path())))
 }

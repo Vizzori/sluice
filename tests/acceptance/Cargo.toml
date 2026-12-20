@@ -17,13 +17,15 @@ harness = false
 
 [dependencies]
 anyhow = "1"
+aws-lc-rs = "1"
 base64 = "0.22"
-cucumber = { version = "0.23", features = ["output-junit"] }
+cucumber = { version = "0.23", features = ["output-json", "output-junit"] }
 futures = "0.3"
 rcgen = { version = "0.14", features = ["pem"] }
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream"] }
 rust_decimal = "1"
+rustix = { version = "1", features = ["process"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }

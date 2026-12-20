@@ -13,6 +13,7 @@ use crate::{
     mock::{DEFAULT_INPUT, DEFAULT_OUTPUT},
     prices::Usage,
     step,
+    steps::common::{metered_before_cut, no_key_in_vm},
     world::{Format, Kind, SluiceWorld, TeamSpec, VM_ADDRESS, dec},
 };
 
@@ -342,30 +343,13 @@ async fn requests_reach_core_with_key(w: &mut SluiceWorld) -> Result<(), String>
     }
 }
 
-/// Everything the VM sent and received: no provider key, no credential added, and the
-/// answer is the provider's, byte for byte.
+/// Everything the VM received: no key, and the answer is the provider's, byte for byte.
 #[then(regex = r"^no request, file or answer inside the VM holds the key$")]
 async fn nothing_in_vm_holds_key(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
-        let keys: Vec<String> = w.dep().await?.provider_keys.values().cloned().collect();
         let answers = w.answers.clone();
-        let provider_answers = w.mock().await?.answers().await?;
-        for a in &answers {
-            let everything = format!("{:?}{}", a.headers, String::from_utf8_lossy(&a.body));
-            for k in &keys {
-                ensure!(!everything.contains(k.as_str()), "{} carried a provider key into the VM", a.what);
-            }
-            for h in ["x-api-key", "authorization", "sluice-key", "set-cookie"] {
-                ensure!(a.header(h).is_none(), "{} carried a {h} header into the VM", a.what);
-            }
-            if a.status == 200 {
-                ensure!(
-                    provider_answers.iter().any(|p| p.body == a.body),
-                    "{} differs from every answer the provider sent", a.what
-                );
-            }
-        }
-        Ok(())
+        ensure!(!answers.is_empty(), "the VM received no answer");
+        no_key_in_vm(w, &answers).await
     }
 }
 
@@ -810,6 +794,11 @@ async fn stream_closed(w: &mut SluiceWorld) -> Result<(), String> {
             !events.iter().any(|e| e.event.as_deref() == Some("message_stop")),
             "the stream ran to its end instead of being closed"
         );
+        // Closed, and charged what was metered: the usage its message_start had reported.
+        let agent = w.agent.clone().context("no agent")?;
+        let metered = metered_before_cut(w, "mock-claude-a", &run.body)?;
+        let s = w.spend_until(&agent.attempt, 10, "the closed stream settled", |s| s.reserved.is_zero()).await?;
+        ensure!(s.spent == metered, "the closed stream was charged {}, it had metered {metered}", s.spent);
         Ok(())
     }
 }

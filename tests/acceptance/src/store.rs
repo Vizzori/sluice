@@ -166,6 +166,34 @@ impl PgServer {
         connect(&self.url_for(PLOW_ROLE, PLOW_PASSWORD, self.port, db)).await
     }
 
+    /// Connect to a scenario's database directly, as sluice's own role.
+    pub async fn connect_as_sluice(&self, db: &str) -> Result<Client> {
+        connect(&self.url_for(SLUICE_ROLE, SLUICE_PASSWORD, self.port, db)).await
+    }
+
+    /// Every row of every table in a scenario's database, as text, one line per row.
+    pub async fn dump(&self, db: &str) -> Result<String> {
+        let c = self.connect_as_sluice(db).await?;
+        let tables = c
+            .query(
+                "SELECT quote_ident(schemaname) || '.' || quote_ident(tablename) FROM pg_catalog.pg_tables \
+                 WHERE schemaname NOT IN ('pg_catalog', 'information_schema')",
+                &[],
+            )
+            .await?;
+        let mut out = String::new();
+        for t in &tables {
+            let table: String = t.get(0);
+            for row in c
+                .query(&format!("SELECT t::text FROM {table} t"), &[])
+                .await?
+            {
+                out.push_str(&format!("{table}: {}\n", row.get::<_, String>(0)));
+            }
+        }
+        Ok(out)
+    }
+
     /// Remove the container this run started, if any.
     pub fn shutdown() {
         if let Some(server) = SERVER.get()

@@ -1,6 +1,6 @@
-# sluice: the testable skeleton (phase 1)
+# sluice: the testable skeleton
 
-Phase 1 writes the acceptance tests and the quality gate before any implementation. This page is
+The acceptance tests and the quality gate were written before any implementation. This page is
 the least design the tests need: sluice's parts, the seams the tests reach them through, and where
 each in-scope FEAT-0 scenario is tested. The requirements themselves live in the family docs
 (`Vizzori/docs`, FEAT-0, `specs/sluice/`), never here.
@@ -42,7 +42,8 @@ these seams, all specified in [test-seams.md](test-seams.md):
    retention job.
 6. **Alerts** are JSON lines with `"level": "alert"` in the core's log.
 7. **Source addresses.** Attempt VMs are clients bound to `127.0.0.2` and `127.0.0.3`.
-8. **Process control.** The suite kills (SIGKILL) and restarts single parts.
+8. **Process control.** The suite kills (SIGKILL) and restarts single parts where a scenario is
+   about a crash, and ends every scenario with an orderly stop (SIGTERM).
 
 ## Scope
 
@@ -56,6 +57,18 @@ All FEAT-0 sluice requirements except three that FEAT-2 (in flight, not approved
 
 The reservation tests follow FEAT-0 exactly: one team, no budget tree.
 
+## Reports and sluice's own scenarios
+
+A run writes two reports: JUnit for CI, and beside it Cucumber JSON, which
+`loam verify FEAT-0 --results` reads.
+
+`tests/acceptance/features/loam/` is what loam generates, and is never edited. Beside it,
+`features/own/` holds sluice's own scenarios, for what a requirement says and none of its
+generated scenarios shows: who may open the admin and the internal listener, what the admin log
+keeps of refused calls and of tickets, that it takes no change, that every admin call is
+refused while the store is down, that registrations made at the same moment never overrun the
+team, and that a core started again finds the budget as it left it.
+
 ## Scenario map
 
 Level: **I** integration (the built binary, black-box, real Postgres, the mock provider), **D**
@@ -65,9 +78,9 @@ Partial: what the scenario says cannot all be observed from outside; the note sa
 | Requirement | Scenario | Level | Note |
 |---|---|---|---|
 | SLUICE-PASS-THROUGH | A nested field sluice does not know reaches the provider | I | request compared as JSON, answer byte for byte |
-| | A stream comes back event by event | I | SSE events compared one by one with what the mock sent |
+| | A stream comes back event by event | I | the mock holds the stream until the client has read its first event; SSE events compared one by one with what the mock sent |
 | | The beta header reaches the provider | I | |
-| | A provider failure is reported and nothing stays reserved | I | the mock process is killed |
+| | A provider failure is reported and nothing stays reserved | I | the mock process is killed with one request in flight, and another is sent after |
 | SLUICE-REQUEST-CHECKS | A request outside the allowed shape never reaches the provider (6 rows) | I | body limit set to 1 MiB in the test deployment |
 | | A model outside the team's models is not allowed | I | |
 | | A missing output limit is set to the cap | I | "reserved from that cap" shown by comparing reservations |
@@ -111,7 +124,7 @@ Partial: what the scenario says cannot all be observed from outside; the note sa
 | SLUICE-ARCH-TRUSTED-EDGE | A review prompt is paid by the team | I | |
 | | A request that names no team is refused | I | |
 | | The attempt network cannot reach the trusted edge | D | network policy of the deployment; one host cannot show it |
-| | A caller without the certificate is turned away | I | no certificate, and a certificate of a foreign root |
+| | A caller without the certificate is turned away | I | no certificate, a certificate of a foreign root, and one of sluice's root that is no trusted caller's |
 | SLUICE-ARCH-ADMIN-LISTENER | An admin path through an edge gets nowhere | I | |
 | | Every team change is on record | I | |
 | | Every registration is on record | I | |

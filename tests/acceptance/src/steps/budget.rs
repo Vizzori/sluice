@@ -236,12 +236,13 @@ async fn key_and_state(w: &mut SluiceWorld, state: String) -> Result<(), String>
             }
             "a key that has used its tokens for the minute" => {
                 let mut spec = TeamSpec::new("team-a", Kind::Anthropic);
-                spec.tokens_per_minute = 1500;
+                spec.tokens_per_minute = 1100;
                 w.put_team(spec).await?;
                 w.new_agent(Kind::Anthropic, dec("1"), Duration::from_secs(1800)).await?;
                 // One request of 1000 input tokens (the mock's count and usage) and up to 100
-                // output tokens fits the minute; a second one does not, whether the minute is
-                // counted by reservation or by metered usage.
+                // output tokens fills the minute. A second one does not fit on its output limit
+                // alone, whether the minute is counted by reservation (1100) or by metered usage
+                // (1050), so sluice can refuse it without asking the provider to count its input.
                 w.activate().await?;
             }
             "a budget store that cannot be reached" => {

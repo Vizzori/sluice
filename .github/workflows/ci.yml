@@ -50,8 +50,8 @@ jobs:
       - run: test -z "$(git status --porcelain -- tests/acceptance/features)"
 
   acceptance:
-    # Phase 1: red by design. The binary is a stub that answers every operation with 501
-    # until the implementation lands; no test is skipped or weakened to make this green.
+    # Red until the last slice of FEAT-0 lands: the parts that are still stubs answer 501. No
+    # test is skipped or weakened to make this green.
     runs-on: ubuntu-24.04
     services:
       postgres:
@@ -78,7 +78,9 @@ jobs:
         if: always()
         with:
           name: acceptance-report
-          path: target/acceptance/report.xml
+          path: |
+            target/acceptance/report.xml
+            target/acceptance/report.json
 
   coverage:
     # Runs once the suite is green, that is once the implementation lands, and then holds

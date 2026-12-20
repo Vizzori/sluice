@@ -1,16 +1,18 @@
-//! Runs loam's generated Gherkin for sluice against the built binary.
+//! Runs loam's generated Gherkin for sluice, and sluice's own beside it, against the built binary.
 //!
 //! `cargo build -p sluice && cargo test -p sluice-acceptance --test acceptance`
 //!
 //! Environment: `SLUICE_BIN` (the binary, default `target/debug/sluice`),
 //! `SLUICE_TEST_DATABASE_URL` (a Postgres superuser URL; without it a container is started),
-//! `SLUICE_ACCEPTANCE_REPORT` (the JUnit report, default `target/acceptance/report.xml`),
+//! `SLUICE_ACCEPTANCE_REPORT` (the JUnit report, default `target/acceptance/report.xml`; the
+//! Cucumber JSON report that `loam verify --results` reads lies beside it, as `.json`),
 //! `SLUICE_ACCEPTANCE_CONCURRENCY` (scenarios at once, default 4), `SLUICE_FEATURES` (another
 //! feature file or directory, to run a subset).
 
 use std::{fs::File, path::PathBuf};
 
 use cucumber::{World as _, WriterExt as _, writer, writer::Stats as _};
+use futures::FutureExt as _;
 use sluice_acceptance::{SluiceWorld, deployment::workspace_root, scope, store::PgServer};
 
 #[tokio::main]
@@ -18,8 +20,12 @@ async fn main() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let features = std::env::var("SLUICE_FEATURES")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| workspace_root().join("tests/acceptance/features/loam"));
-    if !features.exists() {
+        .unwrap_or_else(|_| workspace_root().join("tests/acceptance/features"));
+    if !features.exists()
+        || !workspace_root()
+            .join("tests/acceptance/features/loam")
+            .exists()
+    {
         eprintln!(
             "no generated Gherkin at {}: run `npx loam gherkin FEAT-0 --service sluice` first",
             features.display()
@@ -39,12 +45,23 @@ async fn main() {
     scope::print();
 
     let junit = File::create(&report).expect("report file");
+    let json = File::create(report.with_extension("json")).expect("JSON report file");
     let writer = SluiceWorld::cucumber()
         .max_concurrent_scenarios(concurrency)
+        // An orderly stop, so that every part writes its coverage counters.
+        .after(|_, _, _, _, world| {
+            async move {
+                if let Some(w) = world {
+                    w.stop().await;
+                }
+            }
+            .boxed_local()
+        })
         .with_writer(
             writer::Basic::raw(std::io::stdout(), writer::Coloring::Auto, 0)
                 .summarized()
                 .tee::<SluiceWorld, _>(writer::JUnit::for_tee(junit, 0))
+                .tee::<SluiceWorld, _>(writer::Json::for_tee(json))
                 .normalized(),
         )
         .fail_on_skipped()

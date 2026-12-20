@@ -7,7 +7,6 @@ use anyhow::{Context, bail, ensure};
 use cucumber::{given, then, when};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
     answer::{Answer, money, sse_events},
@@ -15,7 +14,10 @@ use crate::{
     mock::{DEFAULT_COUNT, DEFAULT_INPUT, DEFAULT_OUTPUT},
     prices::Usage,
     step,
-    steps::{common::spend_unchanged, pass_through::agent_stream},
+    steps::{
+        common::{metered_before_cut, no_key_in_vm, spend_unchanged},
+        pass_through::agent_stream,
+    },
     world::{Caller, Format, Kind, OTHER_VM_ADDRESS, SluiceWorld, TeamSpec, VM_ADDRESS, dec},
 };
 
@@ -67,25 +69,19 @@ async fn attempt_finishes(w: &mut SluiceWorld) -> Result<(), String> {
 #[then(regex = r"^no attempt key and no provider key is found$")]
 async fn no_key_found(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
-        let keys: Vec<String> = w.dep().await?.provider_keys.values().cloned().collect();
-        let provider_answers = w.mock().await?.answers().await?;
-        let agent = w.agent.clone().context("no agent")?;
-        for a in w.answers.clone() {
-            let everything = format!("{:?}{}", a.headers, String::from_utf8_lossy(&a.body));
-            for k in &keys {
-                ensure!(!everything.contains(k.as_str()), "{} carried a provider key into the VM", a.what);
-            }
-            for h in ["x-api-key", "authorization", "sluice-key", "set-cookie"] {
-                ensure!(a.header(h).is_none(), "{} carried a {h} header into the VM", a.what);
-            }
-            // Model answers are the provider's bytes, so sluice added nothing to them; the
-            // model list is sluice's own and may hold nothing but model identifiers.
-            if a.what.contains("/v1/models") {
-                let v = a.json()?;
-                let rendered = v.to_string();
-                ensure!(!rendered.contains(&agent.ticket) || rendered.is_empty(), "the model list echoes the ticket");
-            } else {
-                ensure!(provider_answers.iter().any(|p| p.body == a.body), "{} is not the provider's answer", a.what);
+        let answers = w.answers.clone();
+        ensure!(answers.len() == 4, "the VM received {} answers, its agent sent 4 requests", answers.len());
+        no_key_in_vm(w, &answers).await?;
+        // The model list is sluice's own answer: it holds model identifiers and nothing else.
+        let list = answers.iter().find(|a| a.what.contains("/v1/models")).context("no model list")?.json()?;
+        let models = w.team("team-a")?.models.clone();
+        for m in list.get("data").and_then(Value::as_array).context("a ModelList without data")? {
+            for (field, v) in m.as_object().context("a Model that is no object")? {
+                let known = match v.as_str() {
+                    Some(s) => s == "model" || models.iter().any(|m| m == s),
+                    None => !v.is_object() && !v.is_array(),
+                };
+                ensure!(known, "the model list holds {field} = {v}, which is no model identifier");
             }
         }
         Ok(())
@@ -474,7 +470,8 @@ async fn money_stays_reserved(w: &mut SluiceWorld) -> Result<(), String> {
         let reserved: Decimal = w.scratch.get("reserved_after_restart").and_then(Value::as_str).context("no reading")?.parse()?;
         ensure!(reserved > Decimal::ZERO, "nothing was reserved right after the restart");
         let agent = w.agent.clone().context("no agent")?;
-        w.spend_until(&agent.attempt, SWEEP_AFTER_SECONDS * 3 + 10, "the sweep releasing the cut request", |s| s.reserved.is_zero()).await?;
+        let s = w.spend_until(&agent.attempt, SWEEP_AFTER_SECONDS * 3 + 10, "the sweep releasing the cut request", |s| s.reserved.is_zero()).await?;
+        w.scratch.insert("spent_after_sweep".into(), json!(s.spent.to_string()));
         Ok(())
     }
 }
@@ -488,13 +485,17 @@ async fn request_log(w: &mut SluiceWorld) -> anyhow::Result<Vec<Value>> {
 async fn log_not_less_than_metered(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
         let rows = request_log(w).await?;
-        ensure!(!rows.is_empty(), "the request log is empty");
+        ensure!(rows.len() == 2, "the request log holds {} rows for the killed stream and the request after it", rows.len());
         // The held stream's message_start reported 1000 input tokens before the kill.
         let floor = w.prices.cost("mock-claude-a", Usage { input: DEFAULT_INPUT, ..Usage::default() })?;
         let mut costs: Vec<Decimal> = rows.iter().map(|r| decimal_at(r, "/cost/amount")).collect::<anyhow::Result<_>>()?;
         costs.sort();
         let lowest = costs.first().copied().unwrap_or_default();
         ensure!(lowest >= floor, "a request log row shows {lowest}, less than the {floor} metered before the kill");
+        // What the log shows is what the key was charged.
+        let spent: Decimal = w.scratch.get("spent_after_sweep").and_then(Value::as_str).context("no reading")?.parse()?;
+        let logged: Decimal = costs.into_iter().sum();
+        ensure!(logged == spent, "the request log sums to {logged}, the key was charged {spent}");
         Ok(())
     }
 }
@@ -589,38 +590,6 @@ async fn nothing_reserved_provider_nothing(w: &mut SluiceWorld) -> Result<(), St
     }
 }
 
-/// Open a TLS connection to the trusted edge with `identity` (or none), send one request,
-/// and report what came back.
-async fn raw_trusted_attempt(
-    w: &mut SluiceWorld,
-    identity: Option<crate::pki::Pem>,
-) -> anyhow::Result<String> {
-    let dep = w.dep().await?;
-    let config =
-        crate::deployment::rustls_client_config(&dep.pki.root.cert_pem, identity.as_ref())?;
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-    let tcp = tokio::net::TcpStream::connect(dep.trusted_edge_addr()).await?;
-    let name = rustls::pki_types::ServerName::try_from("localhost")?;
-    let mut tls = match connector.connect(name, tcp).await {
-        Ok(t) => t,
-        Err(e) => return Ok(format!("refused in the handshake: {e}")),
-    };
-    let req = "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nSluice-Team: team-a\r\nConnection: close\r\n\r\n";
-    if let Err(e) = tls.write_all(req.as_bytes()).await {
-        return Ok(format!("refused before the request was read: {e}"));
-    }
-    let mut buf = Vec::new();
-    match tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut buf)).await {
-        Ok(Err(e)) if buf.is_empty() => Ok(format!("refused before the request was read: {e}")),
-        Ok(_) if buf.is_empty() => Ok("closed with no answer".into()),
-        Ok(_) => Ok(format!(
-            "ANSWERED: {}",
-            String::from_utf8_lossy(&buf[..buf.len().min(200)])
-        )),
-        Err(_) => Ok("ANSWERED: nothing, but the connection stayed open".into()),
-    }
-}
-
 #[given(
     regex = r"^plumb's CLI in a CI job on a runner of a team's CI, without a client certificate the trusted edge accepts$"
 )]
@@ -632,23 +601,19 @@ async fn plumb_cli_without_cert(w: &mut SluiceWorld) -> Result<(), String> {
 #[when(regex = r"^it connects to the trusted edge$")]
 async fn connects_to_trusted_edge(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
-        let none = raw_trusted_attempt(w, None).await?;
-        let foreign = w.dep().await?.pki.foreign_client.clone();
-        let foreign = raw_trusted_attempt(w, Some(foreign)).await?;
-        w.scratch.insert("connections".into(), json!([none, foreign]));
-        Ok(())
-    }
-}
-
-#[then(regex = r"^the connection is refused before any request is read$")]
-async fn connection_refused(w: &mut SluiceWorld) -> Result<(), String> {
-    step! {
-        let outcomes = w.scratch.get("connections").and_then(Value::as_array).cloned().unwrap_or_default();
-        ensure!(outcomes.len() == 2, "no connection was tried");
-        for (who, o) in ["no client certificate", "a certificate of another root"].iter().zip(&outcomes) {
-            let o = o.as_str().unwrap_or_default();
-            ensure!(!o.starts_with("ANSWERED"), "a caller with {who} was served: {o}");
+        let dep = w.dep().await?;
+        let (addr, pki) = (dep.trusted_edge_addr(), dep.pki.clone());
+        let callers = [
+            ("no client certificate", None),
+            ("a certificate of another root", Some(&pki.foreign_client)),
+            ("a certificate of sluice's root that is no trusted caller's", Some(&pki.admin_client)),
+        ];
+        let mut tried = Vec::new();
+        for (who, identity) in callers {
+            let outcome = dep.raw_request(addr, identity, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nSluice-Team: team-a\r\nConnection: close\r\n\r\n").await?;
+            tried.push(json!([who, outcome]));
         }
+        w.scratch.insert("connections".into(), Value::Array(tried));
         Ok(())
     }
 }
@@ -720,7 +685,7 @@ async fn admin_entry(
         .with_context(|| format!("the admin log holds no {what}"))
 }
 
-fn check_caller_and_time(entry: &Value) -> anyhow::Result<()> {
+pub fn check_caller_and_time(entry: &Value) -> anyhow::Result<()> {
     ensure!(
         entry.get("caller").and_then(Value::as_str) == Some("plow-admin"),
         "the entry's caller is {:?}",
@@ -1139,11 +1104,7 @@ async fn not_less_than_before_break(w: &mut SluiceWorld) -> Result<(), String> {
         let answers = w.mock().await?.answers().await?;
         let rows = request_log(w).await?;
         for a in answers.iter().filter(|a| !a.complete) {
-            let start = sse_events(&a.body).into_iter().find(|e| e.event.as_deref() == Some("message_start")).context("the broken stream had no message_start")?;
-            let v: Value = serde_json::from_str(&start.data)?;
-            let input = v.pointer("/message/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0);
-            let output = v.pointer("/message/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0);
-            let floor = w.prices.cost("mock-claude-a", Usage { input, output, ..Usage::default() })?;
+            let floor = metered_before_cut(w, "mock-claude-a", &a.body)?;
             for r in &rows {
                 let cost = decimal_at(r, "/cost/amount")?;
                 ensure!(cost >= floor, "a row shows {cost}, below the {floor} the stream reported before the break");
@@ -1169,12 +1130,29 @@ async fn runs_against_mock(w: &mut SluiceWorld) -> Result<(), String> {
         w.answers.clear();
         let mut passed = Vec::new();
         for format in [Format::Messages, Format::Responses, Format::Chat] {
-            w.new_agent(format.kind(), dec("1"), Duration::from_secs(1800)).await?;
+            let agent = w.new_agent(format.kind(), dec("1"), Duration::from_secs(1800)).await?;
             let body = w.standard_body(format).await?;
-            let a = w.agent_send(format.path(), &body).await?;
-            passed.push(json!({"format": format.route(), "stream": false, "status": a.status}));
-            let a = agent_stream(w, format, body).await?;
-            passed.push(json!({"format": format.route(), "stream": true, "status": a.status}));
+            let mut spent = Decimal::ZERO;
+            for (n, stream) in [(1, false), (2, true)] {
+                w.mark_provider().await;
+                let a = if stream {
+                    agent_stream(w, format, body.clone()).await?
+                } else {
+                    w.agent_send(format.path(), &body).await?
+                };
+                a.expect_status(200)?;
+                let s = w.spend_until(&agent.attempt, 10, "the request settled", |s| s.requests == n && s.reserved.is_zero()).await?;
+                let sent = w.provider_received_since_mark().await?.into_iter().find(|r| r.is_inference()).context("the provider received no model request")?;
+                let answer = w.mock().await?.answers().await?.into_iter().find(|x| x.request_seq == sent.seq).context("the mock recorded no answer")?;
+                passed.push(json!({
+                    "format": format.route(),
+                    "stream": stream,
+                    "charged": (s.spent - spent).to_string(),
+                    "answer_unchanged": if stream { sse_events(&a.body) == sse_events(&answer.body) } else { a.body == answer.body },
+                    "asked_for_usage": sent.json()?.pointer("/stream_options/include_usage"),
+                }));
+                spent = s.spent;
+            }
         }
         w.scratch.insert("conformance".into(), Value::Array(passed));
         // Without the store: a registration, and a key for a ticket issued before the cut.
@@ -1196,8 +1174,17 @@ async fn passes_all_formats(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
         let runs = w.scratch.get("conformance").and_then(Value::as_array).cloned().unwrap_or_default();
         ensure!(runs.len() == 6, "only {} runs", runs.len());
+        let usage = Usage { input: DEFAULT_INPUT, output: DEFAULT_OUTPUT, ..Usage::default() };
         for r in &runs {
-            ensure!(r["status"] == json!(200), "a conformance run failed: {r}");
+            ensure!(r["answer_unchanged"] == json!(true), "the client did not receive the provider's answer: {r}");
+            // Streamed or not, each request costs exactly what the provider's usage prices at.
+            let model = if r["format"] == json!("messages") { "mock-claude-a" } else { "mock-gpt-a" };
+            let want = w.prices.cost(model, usage)?;
+            ensure!(decimal_at(r, "/charged")? == want, "the request was charged otherwise than {want}: {r}");
+            // A Chat Completions stream reports usage only when it is asked to.
+            if r["format"] == json!("chat") && r["stream"] == json!(true) {
+                ensure!(r["asked_for_usage"] == json!(true), "the provider was not asked for the stream's usage: {r}");
+            }
         }
         Ok(())
     }

@@ -2,10 +2,12 @@
 
 use anyhow::{Context, ensure};
 use cucumber::{given, then, when};
+use rust_decimal::Decimal;
 use serde_json::Value;
 
 use crate::{
-    answer::Spend,
+    answer::{Answer, Spend, sse_events},
+    prices::Usage,
     world::{Format, SluiceWorld, dec},
 };
 
@@ -108,6 +110,94 @@ pub async fn spend_unchanged(w: &mut SluiceWorld) -> anyhow::Result<()> {
         now.requests
     );
     Ok(())
+}
+
+/// The headers an answer of sluice's own needs on the wire. Every other header an attempt VM
+/// receives must be the provider's.
+const TRANSPORT_HEADERS: &[&str] = &[
+    "connection",
+    "content-length",
+    "content-type",
+    "date",
+    "transfer-encoding",
+];
+
+/// No answer carried a key into the attempt VM. The suite does not know the attempt key, so
+/// besides searching for the provider keys it requires every model answer to be the provider's
+/// byte for byte, and refuses every header that neither the provider sent nor HTTP needs.
+pub async fn no_key_in_vm(w: &mut SluiceWorld, answers: &[Answer]) -> anyhow::Result<()> {
+    let keys: Vec<String> = w.dep().await?.provider_keys.values().cloned().collect();
+    let sent = w.mock().await?.answers().await?;
+    for a in answers {
+        let everything = format!("{:?}{}", a.headers, String::from_utf8_lossy(&a.body));
+        for k in &keys {
+            ensure!(
+                !everything.contains(k.as_str()),
+                "{} carried a provider key into the VM",
+                a.what
+            );
+        }
+        let same_body = || sent.iter().filter(|p| p.body == a.body);
+        // The model list is sluice's own answer; every other answer is the provider's.
+        if a.status == 200 && !a.what.contains("/v1/models") {
+            ensure!(
+                same_body().next().is_some(),
+                "{} differs from every answer the provider sent",
+                a.what
+            );
+        }
+        for (name, value) in &a.headers {
+            let providers = same_body().any(|p| {
+                p.headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case(name) && v == value)
+            });
+            ensure!(
+                providers || TRANSPORT_HEADERS.contains(&name.as_str()),
+                "{} carried a header of sluice's own into the VM: {name}",
+                a.what
+            );
+        }
+    }
+    Ok(())
+}
+
+/// What a Messages stream had reported before it was cut: the usage of its `message_start`, at
+/// `model`'s prices.
+pub fn metered_before_cut(w: &SluiceWorld, model: &str, stream: &[u8]) -> anyhow::Result<Decimal> {
+    let start = sse_events(stream)
+        .into_iter()
+        .find(|e| e.event.as_deref() == Some("message_start"))
+        .context("the cut stream had no message_start")?;
+    let v: Value = serde_json::from_str(&start.data)?;
+    let tokens = |field: &str| {
+        v.pointer(&format!("/message/usage/{field}"))
+            .and_then(Value::as_u64)
+            .with_context(|| format!("message_start reports no {field}: {v}"))
+    };
+    w.prices.cost(
+        model,
+        Usage {
+            input: tokens("input_tokens")?,
+            output: tokens("output_tokens")?,
+            ..Usage::default()
+        },
+    )
+}
+
+/// Every connection the When step tried was refused: `connections` holds who tried it and what
+/// came back.
+#[then(regex = r"^the connection is refused before any request is read$")]
+async fn connection_refused(w: &mut SluiceWorld) -> Result<(), String> {
+    step! {
+        let tried = w.scratch.get("connections").and_then(Value::as_array).cloned().unwrap_or_default();
+        ensure!(!tried.is_empty(), "no connection was tried");
+        for t in &tried {
+            let (who, outcome) = (t[0].as_str().unwrap_or("?"), t[1].as_str().unwrap_or_default());
+            ensure!(!outcome.is_empty() && !outcome.starts_with("ANSWERED"), "a caller with {who} was served: {outcome}");
+        }
+        Ok(())
+    }
 }
 
 #[then(regex = r"^the key's spend is unchanged$")]

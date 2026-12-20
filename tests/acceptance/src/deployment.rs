@@ -13,7 +13,11 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
-use tokio::{process::Child, sync::OnceCell};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Child,
+    sync::OnceCell,
+};
 
 use crate::{
     pki::{ATTEMPT_EDGE_NAME, Pem, Pki},
@@ -26,6 +30,8 @@ pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 pub const SWEEP_AFTER_SECONDS: u64 = 3;
 /// The request log retention period this test deployment sets.
 pub const RETENTION_DAYS: u64 = 30;
+/// How long a part may take to stop after SIGTERM.
+const STOP_WITHIN: Duration = Duration::from_secs(30);
 
 /// The provider key references the core holds, and the provider each key is for.
 pub const PROVIDER_KEYS: &[(&str, &str)] = &[
@@ -406,6 +412,38 @@ callers = ["plow-core", "plumb-review", "trusted-repo"]
         Ok(())
     }
 
+    /// Stop every part as a deployment does, with SIGTERM, and wait for it to exit. A part that
+    /// exits by itself also writes its coverage counters; one that is killed loses them.
+    pub async fn stop(&mut self) {
+        let mut stopping = Vec::new();
+        for (name, part) in &mut self.parts {
+            let Some(child) = part.child.take() else {
+                continue;
+            };
+            let pid = child
+                .id()
+                .and_then(|id| i32::try_from(id).ok())
+                .and_then(rustix::process::Pid::from_raw);
+            if let Some(pid) = pid {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+            }
+            stopping.push((*name, child));
+        }
+        for (name, mut child) in stopping {
+            if tokio::time::timeout(STOP_WITHIN, child.wait())
+                .await
+                .is_err()
+            {
+                eprintln!(
+                    "sluice {} was still running {} s after SIGTERM; killing it",
+                    name.subcommand(),
+                    STOP_WITHIN.as_secs()
+                );
+                let _ = child.kill().await;
+            }
+        }
+    }
+
     pub async fn restart(&mut self, part: PartName) -> Result<()> {
         self.kill(part).await?;
         self.spawn(part).await
@@ -494,6 +532,39 @@ callers = ["plow-core", "plumb-review", "trusted-repo"]
             .collect()
     }
 
+    /// Open a TLS connection to `addr` with `identity` (or none), send one request, and report
+    /// what came back. The report starts with `ANSWERED` when the listener read the request.
+    pub async fn raw_request(
+        &self,
+        addr: SocketAddr,
+        identity: Option<&Pem>,
+        request: &str,
+    ) -> Result<String> {
+        let config = rustls_client_config(&self.pki.root.cert_pem, identity)?;
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let tcp = tokio::net::TcpStream::connect(addr).await?;
+        let name = rustls::pki_types::ServerName::try_from("localhost")?;
+        let mut tls = match connector.connect(name, tcp).await {
+            Ok(t) => t,
+            Err(e) => return Ok(format!("refused in the handshake: {e}")),
+        };
+        if let Err(e) = tls.write_all(request.as_bytes()).await {
+            return Ok(format!("refused before the request was read: {e}"));
+        }
+        let mut buf = Vec::new();
+        Ok(
+            match tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut buf)).await {
+                Ok(Err(e)) if buf.is_empty() => format!("refused before the request was read: {e}"),
+                Ok(_) if buf.is_empty() => "closed with no answer".into(),
+                Ok(_) => format!(
+                    "ANSWERED: {}",
+                    String::from_utf8_lossy(&buf[..buf.len().min(200)])
+                ),
+                Err(_) => "ANSWERED: nothing, but the connection stayed open".into(),
+            },
+        )
+    }
+
     pub fn admin_base(&self) -> String {
         format!("https://127.0.0.1:{}", self.ports.admin)
     }
@@ -508,6 +579,17 @@ callers = ["plow-core", "plumb-review", "trusted-repo"]
     }
     pub fn trusted_edge_addr(&self) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], self.ports.trusted_edge))
+    }
+    pub fn admin_addr(&self) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], self.ports.admin))
+    }
+    pub fn internal_addr(&self) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], self.ports.internal))
+    }
+
+    /// Everything every part has logged so far.
+    pub fn logs(&self) -> String {
+        self.parts.keys().map(|p| self.log(*p)).collect()
     }
 
     /// The admin client: plow, with its admin client certificate.

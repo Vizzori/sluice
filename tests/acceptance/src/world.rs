@@ -209,6 +209,17 @@ pub struct StreamRun {
     pub cut: bool,
 }
 
+impl StreamRun {
+    pub fn into_answer(self, what: impl Into<String>) -> Answer {
+        Answer {
+            what: what.into(),
+            status: self.status,
+            headers: self.headers,
+            body: self.body,
+        }
+    }
+}
+
 pub const VM_ADDRESS: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 pub const OTHER_VM_ADDRESS: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
 
@@ -696,7 +707,8 @@ impl SluiceWorld {
 
     /// Start a request as the agent that the mock holds open (a stream after its first event,
     /// a single answer before its first byte) until the script is released. Returns once the
-    /// provider has received it.
+    /// provider has received it and, for a stream, once the client has read the first event:
+    /// sluice passes a stream on event by event, so it arrives while the rest is held.
     pub async fn start_held(
         &mut self,
         format: Format,
@@ -730,7 +742,8 @@ impl SluiceWorld {
                 .header("anthropic-version", "2023-06-01"),
             _ => req.bearer_auth(&agent.ticket),
         };
-        let task = tokio::spawn(read_run(req));
+        let (first_event, first_event_read) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(read_run_telling(req, stream.then_some(first_event)));
         self.held.push(Held {
             script: Some(script),
             task,
@@ -745,13 +758,20 @@ impl SluiceWorld {
                 .filter(|r| r.is_inference())
                 .count();
             if n > 0 {
-                return Ok(());
+                break;
             }
             if tokio::time::Instant::now() > deadline {
                 bail!("fixture: the held request never reached the provider");
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        if stream {
+            tokio::time::timeout(Duration::from_secs(10), first_event_read)
+                .await
+                .context("the provider sent the first event and holds the rest, but within 10 s the client had read no event")?
+                .context("the held stream ended before the client read its first event")?;
+        }
+        Ok(())
     }
 
     /// Release every held request and wait for each to end.
@@ -806,6 +826,13 @@ impl SluiceWorld {
     pub async fn restore_store(&mut self) -> Result<()> {
         self.dep().await?.store.restore();
         Ok(())
+    }
+
+    /// Stop the scenario's deployment, if it started one.
+    pub async fn stop(&mut self) {
+        if let Some(dep) = self.dep.as_mut() {
+            dep.stop().await;
+        }
     }
 
     // ── trusted edge ───────────────────────────────────────────────────────────────────
@@ -873,6 +900,14 @@ pub fn model_ids(v: &Value) -> Result<Vec<String>> {
 
 /// Send a request and read its answer chunk by chunk, noting whether it ended cleanly.
 pub async fn read_run(req: reqwest::RequestBuilder) -> Result<StreamRun> {
+    read_run_telling(req, None).await
+}
+
+/// `read_run`, telling `first_event` as soon as one whole event of the stream has been read.
+async fn read_run_telling(
+    req: reqwest::RequestBuilder,
+    mut first_event: Option<tokio::sync::oneshot::Sender<()>>,
+) -> Result<StreamRun> {
     use futures::StreamExt;
     let res = req.send().await?;
     let status = res.status().as_u16();
@@ -891,7 +926,15 @@ pub async fn read_run(req: reqwest::RequestBuilder) -> Result<StreamRun> {
     let mut stream = res.bytes_stream();
     while let Some(chunk) = stream.next().await {
         match chunk {
-            Ok(c) => body.extend_from_slice(&c),
+            Ok(c) => {
+                body.extend_from_slice(&c);
+                let whole_event = String::from_utf8_lossy(&body)
+                    .replace("\r\n", "\n")
+                    .contains("\n\n");
+                if whole_event && let Some(tell) = first_event.take() {
+                    let _ = tell.send(());
+                }
+            }
             Err(_) => {
                 cut = true;
                 break;

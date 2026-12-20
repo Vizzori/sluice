@@ -19,13 +19,21 @@ sluice ops retention   --config core.toml   # runs the retention job once; exit 
 ```
 
 A part writes its log (JSON lines) to stderr. A part that cannot start exits non-zero and says
-why.
+why, before it opens a listener. On SIGTERM or SIGINT a part stops taking connections, lets the
+requests in flight end (for 20 seconds at most) and exits 0; the suite ends every scenario that
+way, because a killed process writes no coverage counters.
 
 ## Configuration
 
 TOML; paths may be absolute or relative to the file. Every table with `listen` is a listener;
 `cert` and `key` make it TLS; `client_ca` makes it mutual TLS, and only certificates that root
-issued are accepted.
+issued are accepted, with a common name the listener knows: `clients` on the admin listener, the
+configured edges and `sluice-broker` on the internal one, `callers` on the trusted edge. Anyone
+else is refused in the TLS handshake.
+
+A field the core does not know is an error, so that a misspelt limit never passes for one that is
+set. A configuration without `mode` is a production one. `request_log_retention_days` has no
+default.
 
 `core.toml`:
 
@@ -68,7 +76,9 @@ as a provider does, in JSON or SSE. Defaults: `count_tokens` answers `{"input_to
 every answer reports 1000 input and 50 output tokens (`prompt_tokens`/`completion_tokens` in
 Chat Completions), echoes the request's model, and carries a provider request identifier in the
 `request-id` header (Anthropic) or `x-request-id` (OpenAI), unique per answer. A stream has at
-least three events and ends with the format's usage event.
+least three events. Its last event is `message_stop` in Messages, after the `message_delta` with
+the usage; `response.completed` with the usage in Responses; and the usage chunk, followed by
+`[DONE]`, in Chat Completions.
 
 Control API, plain JSON:
 
@@ -97,13 +107,18 @@ fields to it.
  "cost": {"amount": "0.00375", "currency": "USD"}}
 ```
 
-`sluice ops admin-log`, one row per admin call:
+`sluice ops admin-log`, one row per admin call, refused calls and reads included, oldest first:
 
 ```json
 {"time": "RFC 3339", "caller": "plow-admin", "operation": "<operationId>", "target": "…",
- "request": { "…": "the body, a ticket only as its hash" }, "status": 201,
+ "request": { "…": "the body as it was sent" } | null, "status": 201, "code": "…" | null,
  "before": { "…" } | null, "after": { "…" } | null}
 ```
+
+`code` is the refusal's code. `before` and `after` are the contract's `Team` or `AttemptSpend`;
+after `createTicket`, `after` also has `ticketSha256`, the only trace of the ticket. A call the
+store could not take is answered 503 and cannot be in the log; the core writes it to its own log
+instead, as an `error` line with the caller, the operation and the target.
 
 ## Alerts
 
@@ -115,3 +130,7 @@ A JSON line in the core's log with `"level": "alert"` and the details, for examp
 sluice's tables belong to the `sluice` role and grant nothing to any other role. The suite
 connects as `plow` (another product's role on the same server) and expects every read and every
 change of those tables to be refused with `insufficient_privilege`.
+
+The tables are in the schema `sluice`. The core creates and migrates them when it starts
+(`crates/sluice/migrations/`), so its role must own the schema or be allowed to create it. Not
+even that role can change or delete a row of `sluice.admin_log`.
