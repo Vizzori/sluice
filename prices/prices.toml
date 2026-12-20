@@ -1,0 +1,58 @@
+# sluice's pinned price table (SLUICE-ARCH-METERING).
+#
+# Prices are per million tokens, in the table's currency. Every change to this file is reviewed by
+# a person (CODEOWNERS) and must pass the reference test against the providers' published prices
+# before it is used. Phase 1 holds only the mock provider's models, which the acceptance suite
+# prices its expectations from; they are served only while the mock provider is enabled, and the
+# mock is refused in production (SLUICE-ARCH-MOCK). The real models arrive with the
+# implementation, through review.
+version = "phase-1"
+currency = "USD"
+
+[models.mock-claude-a]
+format = "anthropic"
+mock_only = true
+input = "3.00"
+output = "15.00"
+cache_write_5m = "3.75"
+cache_write_1h = "6.00"
+cache_read = "0.30"
+
+[models.mock-claude-b]
+format = "anthropic"
+mock_only = true
+input = "15.00"
+output = "75.00"
+cache_write_5m = "18.75"
+cache_write_1h = "30.00"
+cache_read = "1.50"
+
+[models.mock-claude-c]
+format = "anthropic"
+mock_only = true
+input = "3.00"
+output = "15.00"
+cache_write_5m = "3.75"
+cache_write_1h = "6.00"
+cache_read = "0.30"
+
+[models.mock-gpt-a]
+format = "openai"
+mock_only = true
+input = "2.00"
+output = "8.00"
+cache_read = "0.50"
+
+[models.mock-gpt-b]
+format = "openai"
+mock_only = true
+input = "1.00"
+output = "4.00"
+cache_read = "0.25"
+
+[models.mock-gpt-c]
+format = "openai"
+mock_only = true
+input = "2.00"
+output = "8.00"
+cache_read = "0.50"

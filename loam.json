@@ -1,0 +1,21 @@
+{
+  "docsDir": ".loam-docs",
+  "service": "sluice",
+  "gherkinDir": "tests/acceptance/features",
+  "agentTools": [
+    "claude"
+  ],
+  "agentProfile": "service",
+  "agentFiles": {
+    ".claude/commands/loam-adopt.md": "76da326239b1c10fe93f202b8f67afb335dd2e66dfdc83813baaee999e0ece38",
+    ".claude/commands/loam-implement.md": "5cafe26af0408c087e663120404bcecd64193d1142556eb38991d3495f09d94d",
+    ".claude/commands/loam-check.md": "5bfb4a00f8d5838e9aa658da7c6cb80c51dd5eda89f37d8d6d84156eec9ba029",
+    ".claude/commands/loam-verify.md": "ac36cc77c0f21d570eb42645667388a8e862b5657a29684ba7045737ff73fca9",
+    ".claude/commands/loam-report.md": "7bb61fd15f1916df73ab6279304f6f8bbbef7626eac4d0ab95d6cea6df81a4b5",
+    ".claude/skills/loam-adopt/SKILL.md": "2d7b8b26cf746c5195dca2330ea5d4c0d4534d7ceec4f3555f71658710a5be6f",
+    ".claude/skills/loam-implement/SKILL.md": "f51e13622bd6a82b09a90e871afe36794bcfd2704cf9e87ef50456b3fa4aeead",
+    ".claude/skills/loam-check/SKILL.md": "edc333806c7d94e413d957a1cff401e5fa535223fd4424bbe026ffa9faf2d4ff",
+    ".claude/skills/loam-verify/SKILL.md": "1be5f5f44cbd8eea63cea384c2001e7e9f5ca8da7235332f13e5d955d1464755",
+    ".claude/skills/loam-report/SKILL.md": "820aa3f379a6f7575147e85e06e61ef41da1034262b94a3358190bd74adc64c9"
+  }
+}

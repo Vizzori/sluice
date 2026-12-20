@@ -1,0 +1,123 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  LOAM: "@ybotok/loam@0.2.0-alpha.22"
+
+jobs:
+  fmt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - run: bash scripts/gate.sh fmt
+
+  clippy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: bash scripts/gate.sh clippy
+
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: bash scripts/gate.sh unit
+
+  gherkin:
+    # The committed Gherkin is exactly what loam generates from the pinned docs revision.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - run: scripts/docs-checkout.sh
+      - run: npx -y "$LOAM" gherkin FEAT-0 --service sluice
+      - run: git diff --exit-code -- tests/acceptance/features
+      - run: test -z "$(git status --porcelain -- tests/acceptance/features)"
+
+  acceptance:
+    # Every scenario runs, and the reports show every one that fails. While parts of sluice are
+    # stubs, tests/acceptance/expected-failures.txt names the scenarios they make fail: the job is
+    # red when any other fails, when a listed one passes or is gone, and when one fails for any
+    # reason but a stub's 501. The list only gets shorter.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres-ci-only
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s
+          --health-retries 30
+    env:
+      SLUICE_TEST_DATABASE_URL: postgres://postgres:postgres-ci-only@127.0.0.1:5432/postgres
+      SLUICE_ACCEPTANCE_REPORT: ${{ github.workspace }}/target/acceptance/report.xml
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: bash scripts/gate.sh acceptance
+      - name: The run did not change the list of expected failures
+        run: git diff --exit-code -- tests/acceptance/expected-failures.txt
+      - name: Summary
+        if: always()
+        run: python3 scripts/junit-summary.py "$SLUICE_ACCEPTANCE_REPORT" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: acceptance-report
+          path: |
+            target/acceptance/report.xml
+            target/acceptance/report.json
+
+  coverage:
+    # Unit and acceptance tests together must cover this share of sluice's lines.
+    needs: [unit, acceptance]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres-ci-only
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s
+          --health-retries 30
+    env:
+      SLUICE_TEST_DATABASE_URL: postgres://postgres:postgres-ci-only@127.0.0.1:5432/postgres
+      COVERAGE_MIN_LINES: "80"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-llvm-cov
+      - name: Instrumented unit and acceptance tests
+        run: |
+          source <(cargo llvm-cov show-env --export-prefix)
+          cargo llvm-cov clean --workspace
+          cargo build --locked -p sluice
+          cargo test --locked --workspace --exclude sluice-acceptance --all-targets
+          SLUICE_BIN="${CARGO_LLVM_COV_TARGET_DIR}/debug/sluice" cargo test --locked -p sluice-acceptance --test acceptance
+          cargo llvm-cov report --package sluice --fail-under-lines "$COVERAGE_MIN_LINES" --summary-only

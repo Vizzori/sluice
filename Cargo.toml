@@ -1,0 +1,46 @@
+[workspace]
+resolver = "3"
+members = ["crates/sluice", "tests/acceptance"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+rust-version = "1.97"
+publish = false
+
+# The half of `docs/CODE-STYLE.md` that a linter can hold. An exception is an `#[expect]` with a
+# reason beside the line it excuses: it fails the build once the line no longer needs it.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+# At most four parameters; the number is in `clippy.toml`.
+too_many_arguments = "deny"
+# A crash the compiler offered to prevent.
+dbg_macro = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+string_slice = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+unwrap_used = "deny"
+# A number that silently becomes another one.
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+# A failure that nobody hears about, and a variant that falls into somebody else's branch.
+let_underscore_must_use = "deny"
+map_err_ignore = "deny"
+unused_result_ok = "deny"
+wildcard_enum_match_arm = "deny"
+# Who may print, read the command line and end the process; `clippy.toml` names the rest.
+disallowed_methods = "deny"
+exit = "deny"
+print_stderr = "deny"
+print_stdout = "deny"
+# `async` that waits for nothing.
+unused_async = "deny"
+# An exception says why, and goes when it is no longer needed.
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
