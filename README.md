@@ -6,8 +6,10 @@ A narrow model gateway for AI coding agents: provider keys never leave it, every
 FEAT-0 is being implemented slice by slice, behind acceptance tests written first. Done: the
 core's admin plane (teams, attempt registrations, tickets, spend, revocation and the admin log) on
 the Postgres budget store. The edges, the key broker and the mock provider are still stubs that
-answer `501 not_implemented`, so nothing can spend yet and the acceptance suite is red for what
-is left. The requirements live in the family docs (`Vizzori/docs`, FEAT-0, `specs/sluice/`); see
+answer `501 not_implemented`, and say so in their log when they start: nothing can spend yet, and
+this is no working gateway. The scenarios that fail for that reason alone are listed in
+[expected-failures.txt](tests/acceptance/expected-failures.txt); a run is green when exactly those
+fail. The requirements live in the family docs (`Vizzori/docs`, FEAT-0, `specs/sluice/`); see
 [the skeleton](docs/design/skeleton.md) for the parts, the scenario map and what is deferred, and
 [the test seams](docs/design/test-seams.md).
 
@@ -28,5 +30,5 @@ cargo test -p sluice-acceptance --test acceptance         # reports: target/acce
 [AGENTS.md](AGENTS.md) says how to work here and [docs/CODE-STYLE.md](docs/CODE-STYLE.md) has the
 rules the code keeps. `bash scripts/gate.sh` runs what CI runs: formatting, clippy, the unit tests
 with the check of the code's limits and layers, and the acceptance suite. CI also checks that the
-committed Gherkin is what loam generates and, once the suite is green, that the tests cover at
-least 80 % of sluice's lines.
+committed Gherkin is what loam generates, and that the tests cover at least 80 % of sluice's
+lines.

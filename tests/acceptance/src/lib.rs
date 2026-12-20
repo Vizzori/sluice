@@ -11,6 +11,7 @@
 
 pub mod answer;
 pub mod deployment;
+pub mod expected;
 pub mod mock;
 pub mod pki;
 pub mod prices;

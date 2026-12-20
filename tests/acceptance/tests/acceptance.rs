@@ -21,7 +21,9 @@ use std::{fs::File, path::PathBuf};
 
 use cucumber::{World as _, WriterExt as _, writer, writer::Stats as _};
 use futures::FutureExt as _;
-use sluice_acceptance::{SluiceWorld, deployment::workspace_root, scope, store::PgServer};
+use sluice_acceptance::{
+    SluiceWorld, deployment::workspace_root, expected, scope, store::PgServer,
+};
 
 #[tokio::main]
 async fn main() {
@@ -83,7 +85,24 @@ async fn main() {
         .await;
     PgServer::shutdown();
     println!("JUnit report: {}", report.display());
-    if writer.execution_has_failed() || writer.parsing_errors() > 0 {
+    let json = std::fs::read_to_string(report.with_extension("json")).expect("JSON report");
+    let ran = expected::ran(&json).expect("a report of what ran");
+    let list = workspace_root().join("tests/acceptance/expected-failures.txt");
+    let listed = expected::listed(&std::fs::read_to_string(list).expect("expected-failures.txt"));
+    let whole = std::env::var_os("SLUICE_FEATURES").is_none();
+    let surprises = expected::surprises(&ran, &listed, whole);
+    let failed = ran.iter().filter(|r| r.failure.is_some()).count();
+    let passed = ran.iter().filter(|r| r.failure.is_none()).count();
+    println!(
+        "{passed} scenarios pass, {failed} fail, {} are listed to fail",
+        listed.len()
+    );
+    for surprise in &surprises {
+        eprintln!("{surprise}");
+    }
+    // A failure the report does not show is one all the same.
+    let unseen = writer.execution_has_failed() && failed == 0;
+    if unseen || writer.parsing_errors() > 0 || !surprises.is_empty() {
         std::process::exit(1);
     }
 }

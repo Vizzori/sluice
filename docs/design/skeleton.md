@@ -66,8 +66,29 @@ A run writes two reports: JUnit for CI, and beside it Cucumber JSON, which
 `features/own/` holds sluice's own scenarios, for what a requirement says and none of its
 generated scenarios shows: who may open the admin and the internal listener, what the admin log
 keeps of refused calls and of tickets, that it takes no change, that every admin call is
-refused while the store is down, that registrations made at the same moment never overrun the
-team, and that a core started again finds the budget as it left it.
+refused while the store is down, that a certificate which expired opens nothing, that a call
+whose body never ends is refused, that an identifier sluice cannot keep stands for no other, that
+registrations made at the same moment never overrun the team whatever the database's defaults
+are, that a ticket never outlives its registration, that a core started again finds the budget
+as it left it, and that a stub says it is one.
+
+While parts are stubs, the scenarios they make fail are listed in
+`tests/acceptance/expected-failures.txt`. All of them run and the reports show each failure; the
+run is green only when exactly the listed ones fail, each with a stub's `501`. The change that
+makes a scenario pass takes its line away.
+
+## Known gaps
+
+What sluice does not do yet and no scenario shows, with the slice that brings it:
+
+| Gap | When |
+|---|---|
+| A body over the limit may end in a broken connection instead of the `400` | with the edges |
+| The stubs ask for no client certificate | with the edges and the broker, which replace them |
+| The number of open connections has no limit | with the edges |
+| The connection to Postgres has no TLS | before a deployment where the store is on another host |
+| The store's own limits on a lock wait and on an idle transaction are not set; a call gives up after 5 seconds, the database does not | with the paid request |
+| A provider's address may be `http://` outside tests too | with the paid request |
 
 ## Scenario map
 

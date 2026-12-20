@@ -1,0 +1,77 @@
+# Scenarios that fail because a part of sluice is still a stub (see src/expected.rs). A run is
+# green only when exactly these fail, each with a stub's 501. Take a line away with the change that
+# makes its scenario pass; this list only gets shorter, and goes with the last stub.
+loam/a-key-lists-only-its-team-s-models.feature: The list is the team's #1
+loam/a-key-lists-only-its-team-s-models.feature: The list is refused when it cannot be trusted #1
+loam/a-key-lists-only-its-team-s-models.feature: The list is refused when it cannot be trusted #2
+loam/a-key-lists-only-its-team-s-models.feature: The list is refused when it cannot be trusted #3
+loam/a-key-lists-only-its-team-s-models.feature: The list is refused when it cannot be trusted #4
+loam/a-request-outside-the-allowed-shape-is-refused.feature: A request outside the allowed shape never reaches the provider #1
+loam/a-request-outside-the-allowed-shape-is-refused.feature: A request outside the allowed shape never reaches the provider #2
+loam/a-request-outside-the-allowed-shape-is-refused.feature: A request outside the allowed shape never reaches the provider #3
+loam/a-request-outside-the-allowed-shape-is-refused.feature: A request outside the allowed shape never reaches the provider #4
+loam/a-request-outside-the-allowed-shape-is-refused.feature: A request outside the allowed shape never reaches the provider #5
+loam/a-request-outside-the-allowed-shape-is-refused.feature: A request outside the allowed shape never reaches the provider #6
+loam/a-request-outside-the-allowed-shape-is-refused.feature: A model outside the team's models is not allowed #1
+loam/a-request-outside-the-allowed-shape-is-refused.feature: A missing output limit is set to the cap #1
+loam/a-request-outside-the-allowed-shape-is-refused.feature: An output limit above the cap is lowered #1
+loam/an-attempt-is-registered-and-its-whole-budget-reserved-before-it-can-have-a-key.feature: A registration sluice cannot make #5
+loam/an-attempt-key-can-be-revoked.feature: A revoked key stops at once #1
+loam/an-attempt-key-can-be-revoked.feature: Revoking before the key exists #1
+loam/an-attempt-key-can-be-revoked.feature: Revoking twice #1
+loam/an-attempt-key-can-be-revoked.feature: A revocation sluice cannot make #2
+loam/an-attempt-ticket-buys-the-key-of-a-registered-attempt.feature: A ticket buys one key #1
+loam/an-attempt-ticket-buys-the-key-of-a-registered-attempt.feature: A new ticket voids the one before #1
+loam/an-attempt-ticket-buys-the-key-of-a-registered-attempt.feature: An expired ticket buys nothing, and the budget stays reserved #1
+loam/an-attempt-ticket-buys-the-key-of-a-registered-attempt.feature: A ticket sluice cannot issue #5
+loam/an-attempt-ticket-buys-the-key-of-a-registered-attempt.feature: A ticket sluice cannot issue #8
+loam/an-exhausted-budget-is-final-a-busy-key-may-retry.feature: A refused request never reaches the provider #1
+loam/an-exhausted-budget-is-final-a-busy-key-may-retry.feature: A refused request never reaches the provider #2
+loam/an-exhausted-budget-is-final-a-busy-key-may-retry.feature: A refused request never reaches the provider #3
+loam/an-exhausted-budget-is-final-a-busy-key-may-retry.feature: A refused request never reaches the provider #4
+loam/an-exhausted-budget-is-final-a-busy-key-may-retry.feature: A refused request never reaches the provider #5
+loam/an-exhausted-budget-is-final-a-busy-key-may-retry.feature: A refused request never reaches the provider #6
+loam/an-exhausted-budget-is-final-a-busy-key-may-retry.feature: A refused request never reaches the provider #7
+loam/an-exhausted-budget-is-final-a-busy-key-may-retry.feature: A busy key succeeds when it retries #1
+loam/an-exhausted-budget-is-final-a-busy-key-may-retry.feature: A spent budget stays spent #1
+loam/an-exhausted-budget-is-final-a-busy-key-may-retry.feature: A raised team budget lets the team spend again #1
+loam/arch--budget-is-reserved-before-every-request-a-store-outage-refuses.feature: The store is down and nothing is sent #1
+loam/arch--budget-is-reserved-before-every-request-a-store-outage-refuses.feature: The store is down and nothing is registered #1
+loam/arch--budget-is-reserved-before-every-request-a-store-outage-refuses.feature: Concurrent requests do not overrun a budget #1
+loam/arch--budget-is-reserved-before-every-request-a-store-outage-refuses.feature: The core is killed in the middle of a stream #1
+loam/arch--spend-is-metered-from-the-stream-priced-by-a-pinned-table-logged-for-the-configured-retention-period.feature: The answer's model sets the price #1
+loam/arch--spend-is-metered-from-the-stream-priced-by-a-pinned-table-logged-for-the-configured-retention-period.feature: Cached tokens are charged once #1
+loam/arch--spend-is-metered-from-the-stream-priced-by-a-pinned-table-logged-for-the-configured-retention-period.feature: An unknown usage field charges the whole reservation #1
+loam/arch--spend-is-metered-from-the-stream-priced-by-a-pinned-table-logged-for-the-configured-retention-period.feature: Request log rows are kept for the configured retention period #1
+loam/arch--spend-is-metered-from-the-stream-priced-by-a-pinned-table-logged-for-the-configured-retention-period.feature: A day of spend can be matched to the provider's bill #1
+loam/arch--the-admin-api-has-its-own-listener-and-network-every-call-is-logged.feature: An admin path through an edge gets nowhere #1
+loam/arch--the-attempt-edge-adds-the-key-outside-the-vm.feature: The key never enters the VM #1
+loam/arch--the-attempt-edge-adds-the-key-outside-the-vm.feature: The ticket is replaced by the key #1
+loam/arch--the-attempt-edge-adds-the-key-outside-the-vm.feature: A value that is no live ticket goes nowhere #1
+loam/arch--the-attempt-edge-adds-the-key-outside-the-vm.feature: A value that is no live ticket goes nowhere #2
+loam/arch--the-attempt-edge-adds-the-key-outside-the-vm.feature: A value that is no live ticket goes nowhere #3
+loam/arch--the-attempt-edge-adds-the-key-outside-the-vm.feature: A value that is no live ticket goes nowhere #4
+loam/arch--the-attempt-edge-adds-the-key-outside-the-vm.feature: A ticket works only from the address that used it first #1
+loam/arch--the-attempt-edge-adds-the-key-outside-the-vm.feature: A route outside the data plane goes nowhere #1
+loam/arch--the-mock-provider-is-off-in-production-conformance-tests-run-all-three-formats-against-it.feature: A broken stream is metered the same way every time #1
+loam/arch--the-mock-provider-is-off-in-production-conformance-tests-run-all-three-formats-against-it.feature: Conformance covers every format #1
+loam/arch--the-trusted-edge-serves-only-plumb-s-review-service-and-plow-s-validator-and-reserves-like-any-other.feature: A review prompt is paid by the team #1
+loam/arch--the-trusted-edge-serves-only-plumb-s-review-service-and-plow-s-validator-and-reserves-like-any-other.feature: A request that names no team is refused #1
+loam/arch--the-trusted-edge-serves-only-plumb-s-review-service-and-plow-s-validator-and-reserves-like-any-other.feature: A caller without the certificate is turned away #1
+loam/one-key-for-one-attempt-only-for-the-ticket-of-a-registered-attempt.feature: A ticket buys a key the VM never sees #1
+loam/one-key-for-one-attempt-only-for-the-ticket-of-a-registered-attempt.feature: An edge that restarts gets the same key #1
+loam/one-key-for-one-attempt-only-for-the-ticket-of-a-registered-attempt.feature: A key past its time to live stops #1
+loam/the-spend-of-one-attempt-can-be-read.feature: Spend is final once the key is revoked and idle #1
+loam/the-spend-of-one-attempt-can-be-read.feature: Spend in flight is not final #1
+loam/the-spend-of-one-attempt-can-be-read.feature: Spend sluice cannot give #2
+loam/three-request-formats-pass-through-unchanged.feature: A nested field sluice does not know reaches the provider #1
+loam/three-request-formats-pass-through-unchanged.feature: A stream comes back event by event #1
+loam/three-request-formats-pass-through-unchanged.feature: The beta header reaches the provider #1
+loam/three-request-formats-pass-through-unchanged.feature: A provider failure is reported and nothing stays reserved #1
+loam/tokens-can-be-counted-before-sending.feature: Counting costs nothing, even on a spent budget #1
+loam/tokens-can-be-counted-before-sending.feature: A count is refused like a model request #1
+loam/tokens-can-be-counted-before-sending.feature: A count is refused like a model request #2
+loam/tokens-can-be-counted-before-sending.feature: A count is refused like a model request #3
+loam/tokens-can-be-counted-before-sending.feature: A count is refused like a model request #4
+loam/tokens-can-be-counted-before-sending.feature: A count is refused like a model request #5
+loam/tokens-can-be-counted-before-sending.feature: A count is refused like a model request #6
