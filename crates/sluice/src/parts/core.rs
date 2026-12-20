@@ -44,6 +44,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
     store.prepare().await?;
 
     let stop = stop_signal()?;
+    stub::warn("internal");
     let admin_listener = Listener::bind("admin", &a.listen, Some(admin_tls)).await?;
     let internal_listener = Listener::bind("internal", &i.listen, Some(internal_tls)).await?;
     let admin = Arc::new(Admin {

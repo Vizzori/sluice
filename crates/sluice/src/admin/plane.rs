@@ -21,13 +21,15 @@ use crate::{
     prices::PriceTable,
     store::{
         admin_log::{AdminEntry, log_admin_call},
-        connection::Store,
+        connection::{Store, begin},
     },
 };
 
 /// How long the store may take over one call. A call that takes longer is refused as if the
 /// store could not be reached.
 const STORE_WITHIN: Duration = Duration::from_secs(5);
+/// How long a client may take to send the body of a call.
+const BODY_WITHIN: Duration = Duration::from_secs(10);
 
 pub struct Admin {
     pub config: CoreConfig,
@@ -39,7 +41,10 @@ pub struct Admin {
 struct Received<'a> {
     caller: &'a str,
     operation: Operation,
-    /// The identifier in the path.
+    /// The identifier in the path, if what was sent there is text.
+    id: Option<&'a str>,
+    /// What the log calls it: the identifier, or else what was sent in its place. Never an
+    /// identifier itself then: `a%00b` as it was sent is what `a%2500b` means.
     target: &'a str,
     body: Option<Value>,
 }
@@ -54,27 +59,26 @@ impl Admin {
             return Refusal::new(Code::RouteUnknown, message).response();
         };
         let id = percent_decode_str(raw_id).decode_utf8().ok();
-        // What the log can hold: the identifier, or else what was sent in its place.
-        let target = match &id {
-            Some(id) if fits_the_store(id) => id.as_ref(),
-            _ => raw_id,
-        };
-        let (body, asked) = if operation.has_body() {
+        let id = id.as_deref();
+        let target = id.filter(|id| fits_the_store(id)).unwrap_or(raw_id);
+        let (body, unread) = if operation.has_body() {
             match self.read_body(request).await {
-                Ok(body) => {
-                    let asked = self.check(operation, target, &body);
-                    (Some(body), asked)
-                }
-                Err(refusal) => (None, Err(refusal)),
+                Ok(body) => (Some(body), None),
+                Err(refusal) => (None, Some(refusal)),
             }
         } else {
-            (None, self.check(operation, target, &Value::Null))
+            (None, None)
         };
         let received = Received {
             caller: &caller,
             operation,
+            id,
             target,
             body,
+        };
+        let asked = match unread {
+            Some(refusal) => Err(refusal),
+            None => self.check(&received),
         };
         let done = tokio::time::timeout(STORE_WITHIN, self.run(&received, asked))
             .await
@@ -107,7 +111,11 @@ impl Admin {
             request.into_body(),
             usize::try_from(limit).unwrap_or(usize::MAX),
         );
-        let body = limited.collect().await.map_err(|e| {
+        let Ok(body) = tokio::time::timeout(BODY_WITHIN, limited.collect()).await else {
+            let within = BODY_WITHIN.as_secs();
+            return Err(refused(format!("the body took longer than {within} s")));
+        };
+        let body = body.map_err(|e| {
             refused(format!(
                 "the body could not be read, or is larger than {limit} bytes: {e}"
             ))
@@ -117,29 +125,31 @@ impl Admin {
     }
 
     /// Check all of a request that can be checked without the store.
-    fn check(&self, operation: Operation, target: &str, body: &Value) -> Result<Asked, Refusal> {
-        let currency = &self.prices.currency;
-        Ok(match operation {
+    fn check(&self, received: &Received<'_>) -> Result<Asked, Refusal> {
+        let body = received.body.as_ref().unwrap_or(&Value::Null);
+        let id = received.id;
+        let known = || request::known_attempt_id(id, received.target);
+        Ok(match received.operation {
             Operation::PutTeam => {
-                Asked::PutTeam(request::team(target, body, &self.config, &self.prices)?)
+                Asked::PutTeam(request::team(id, body, &self.config, &self.prices)?)
             }
             Operation::RegisterAttempt => Asked::Register(
-                request::new_attempt_id(target)?,
-                request::registration(body, currency)?,
+                request::new_attempt_id(id)?,
+                request::registration(body, &self.prices.currency)?,
             ),
             Operation::CreateTicket => {
                 let ticket = request::ticket(body, &self.config)?;
-                Asked::Ticket(request::known_attempt_id(target)?, ticket)
+                Asked::Ticket(known()?, ticket)
             }
-            Operation::GetAttemptSpend => Asked::Spend(request::known_attempt_id(target)?),
-            Operation::RevokeAttemptKey => Asked::Revoke(request::known_attempt_id(target)?),
+            Operation::GetAttemptSpend => Asked::Spend(known()?),
+            Operation::RevokeAttemptKey => Asked::Revoke(known()?),
         })
     }
 
     /// Do what was asked and write it down, in one transaction.
     async fn run(&self, received: &Received<'_>, asked: Result<Asked, Refusal>) -> Result<Done> {
         let mut connection = self.store.connection().await?;
-        let tx = connection.transaction().await?;
+        let tx = begin(&mut connection).await?;
         let call = Call {
             tx: &tx,
             store: &self.store,

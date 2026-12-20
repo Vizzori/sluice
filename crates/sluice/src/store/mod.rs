@@ -3,8 +3,9 @@
 //! change and its entry in the admin log are written together or not at all.
 //!
 //! Two rules keep the money right when calls meet. A call that reads a team's or an attempt's row
-//! to change it takes its lock first, the attempt's before the team's. And time is always the
-//! database's: every state follows from the times in the row and `statement_timestamp()`.
+//! to change it takes its lock first, the attempt's before the team's, in a transaction that
+//! `connection::begin` began. And time is always the database's: every state follows from the times
+//! in the row and `statement_timestamp()`.
 
 pub mod admin_log;
 pub mod attempts;

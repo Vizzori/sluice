@@ -131,18 +131,20 @@ fn amount(money: &MoneyBody, field: &str, currency: &str) -> Result<Decimal, Ref
     })
 }
 
-/// The identifier of an attempt to register.
-pub fn new_attempt_id(raw: &str) -> Result<AttemptId, Refusal> {
-    AttemptId::parse(raw).ok_or_else(|| {
+/// The identifier of an attempt to register, from the path: `None` if what was sent is no text.
+pub fn new_attempt_id(id: Option<&str>) -> Result<AttemptId, Refusal> {
+    id.and_then(AttemptId::parse).ok_or_else(|| {
         refused(format!(
-            "an attempt's identifier is at most {MAX_ATTEMPT_ID_BYTES} bytes, with no control character"
+            "an attempt's identifier is at most {MAX_ATTEMPT_ID_BYTES} bytes of UTF-8, with no control character"
         ))
     })
 }
 
-/// The identifier of an attempt that should be registered. Text that is no identifier cannot be.
-pub fn known_attempt_id(raw: &str) -> Result<AttemptId, Refusal> {
-    AttemptId::parse(raw).ok_or_else(|| attempt_unknown(raw))
+/// The identifier of an attempt that should be registered. What is no identifier cannot be; the
+/// answer then names what was `sent`.
+pub fn known_attempt_id(id: Option<&str>, sent: &str) -> Result<AttemptId, Refusal> {
+    id.and_then(AttemptId::parse)
+        .ok_or_else(|| attempt_unknown(sent))
 }
 
 pub fn attempt_unknown(id: &str) -> Refusal {
@@ -153,18 +155,18 @@ pub fn attempt_unknown(id: &str) -> Refusal {
 }
 
 pub fn team(
-    id: &str,
+    id: Option<&str>,
     request: &Value,
     config: &CoreConfig,
     prices: &PriceTable,
 ) -> Result<Team, Refusal> {
-    let team_id = TeamId::parse(id).ok_or_else(|| {
+    let team_id = id.and_then(TeamId::parse).ok_or_else(|| {
         refused(
             "a team's identifier is 1 to 63 lower-case letters, digits and hyphens, and starts with no hyphen",
         )
     })?;
     let asked: TeamBody = body(request)?;
-    if asked.team_id.is_some_and(|t| t != id) {
+    if asked.team_id.is_some_and(|t| t != team_id.as_str()) {
         return Err(refused("teamId is not the team the path names"));
     }
     let key_ref = asked.provider_key_ref;
@@ -348,7 +350,7 @@ mod tests {
 
     fn read_team(body: &Value) -> Result<Team, Refusal> {
         let prices = PriceTable::built_in().expect("prices");
-        team("team-a", body, &one_edge(), &prices)
+        team(Some("team-a"), body, &one_edge(), &prices)
     }
 
     #[test]

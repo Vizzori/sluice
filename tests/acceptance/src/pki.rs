@@ -60,6 +60,11 @@ pub struct Pki {
 }
 
 pub const ATTEMPT_EDGE_NAME: &str = "edge-1";
+const ROOT_NAME: &str = "sluice-test-root";
+const ADMIN_CLIENT_NAME: &str = "plow-admin";
+/// With the hour before they are made, between the 24 and 72 hours SLUICE-ARCH-KEYS-IN-CORE asks of
+/// every certificate between sluice's parts and of the admin client certificate.
+const LIVES: Duration = Duration::hours(47);
 
 fn write(dir: &Path, name: &str, cert_pem: String, key_pem: String) -> Result<Pem> {
     let cert = dir.join(format!("{name}.crt"));
@@ -74,13 +79,18 @@ fn write(dir: &Path, name: &str, cert_pem: String, key_pem: String) -> Result<Pe
     })
 }
 
-fn ca(dir: &Path, name: &str) -> Result<(Pem, CertificateParams, KeyPair)> {
+fn ca_params(name: &str) -> Result<CertificateParams> {
     let mut params = CertificateParams::new(Vec::<String>::new())?;
     params.distinguished_name.push(DnType::CommonName, name);
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     params.not_before = OffsetDateTime::now_utc() - Duration::hours(1);
     params.not_after = OffsetDateTime::now_utc() + Duration::hours(48);
+    Ok(params)
+}
+
+fn ca(dir: &Path, name: &str) -> Result<(Pem, CertificateParams, KeyPair)> {
+    let params = ca_params(name)?;
     let key = KeyPair::generate()?;
     let cert = params.self_signed(&key)?;
     let pem = write(dir, name, cert.pem(), key.serialize_pem())?;
@@ -92,9 +102,10 @@ enum Role {
     Client,
 }
 
-/// A certificate authority, and the directory its certificates are written to.
+/// A certificate authority, the directory its certificates are written to, and how long they live.
 struct Authority<'a> {
     dir: &'a Path,
+    lives: Duration,
     issuer: Issuer<'a, &'a KeyPair>,
 }
 
@@ -116,10 +127,8 @@ impl Authority<'_> {
             Role::Server => vec![ExtendedKeyUsagePurpose::ServerAuth],
             Role::Client => vec![ExtendedKeyUsagePurpose::ClientAuth],
         };
-        // Between 24 and 72 hours, as SLUICE-ARCH-KEYS-IN-CORE asks of every certificate between
-        // sluice's parts and of the admin client certificate.
         params.not_before = OffsetDateTime::now_utc() - Duration::hours(1);
-        params.not_after = OffsetDateTime::now_utc() + Duration::hours(47);
+        params.not_after = OffsetDateTime::now_utc() + self.lives;
         let key = KeyPair::generate()?;
         let cert = params.signed_by(&key, &self.issuer)?;
         write(self.dir, file, cert.pem(), key.serialize_pem())
@@ -129,14 +138,16 @@ impl Authority<'_> {
 impl Pki {
     pub fn generate(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
-        let (root, root_params, root_key) = ca(dir, "sluice-test-root")?;
+        let (root, root_params, root_key) = ca(dir, ROOT_NAME)?;
         let (foreign_root, foreign_params, foreign_key) = ca(dir, "foreign-test-root")?;
         let sluice = Authority {
             dir,
+            lives: LIVES,
             issuer: Issuer::from_params(&root_params, &root_key),
         };
         let foreign = Authority {
             dir,
+            lives: LIVES,
             issuer: Issuer::from_params(&foreign_params, &foreign_key),
         };
         Ok(Self {
@@ -153,7 +164,7 @@ impl Pki {
                 "sluice-trusted-edge",
                 Role::Server,
             )?,
-            admin_client: sluice.leaf("plow-admin", "plow-admin", Role::Client)?,
+            admin_client: sluice.leaf("plow-admin", ADMIN_CLIENT_NAME, Role::Client)?,
             attempt_edge_client: sluice.leaf(
                 "attempt-edge-client",
                 &format!("attempt-edge:{ATTEMPT_EDGE_NAME}"),
@@ -172,5 +183,19 @@ impl Pki {
             root,
             foreign_root,
         })
+    }
+
+    /// Another certificate of plow's admin client, which expires when `lives` has passed.
+    pub fn admin_client_for(&self, dir: &Path, lives: Duration) -> Result<Pem> {
+        let (params, key) = (
+            ca_params(ROOT_NAME)?,
+            KeyPair::from_pem(&self.root.key_pem)?,
+        );
+        let sluice = Authority {
+            dir,
+            lives,
+            issuer: Issuer::from_params(&params, &key),
+        };
+        sluice.leaf("plow-admin-short", ADMIN_CLIENT_NAME, Role::Client)
     }
 }

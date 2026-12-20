@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use deadpool_postgres::{
     Manager, ManagerConfig, Object, Pool, RecyclingMethod, Runtime, Transaction,
 };
-use tokio_postgres::NoTls;
+use tokio_postgres::{IsolationLevel, NoTls};
 
 use crate::kernel::ids::{AttemptId, TeamId};
 
@@ -62,6 +62,16 @@ impl Store {
             .await
             .context("connecting to the budget store")
     }
+}
+
+/// Begin a transaction in which each statement sees all that was committed before it, whatever the
+/// database's default is. With one snapshot for the whole transaction, a call that waited for a
+/// lock would not see what the call before it did, and would give the same budget away again.
+pub async fn begin(connection: &mut Object) -> Result<Transaction<'_>> {
+    let transaction = connection
+        .build_transaction()
+        .isolation_level(IsolationLevel::ReadCommitted);
+    Ok(transaction.start().await?)
 }
 
 /// Wait for the lock of a team or an attempt, whether or not it exists yet, and hold it to the

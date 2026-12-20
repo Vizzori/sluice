@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use hyper::Uri;
 use serde::Deserialize;
 
@@ -142,6 +142,20 @@ pub struct TrustedEdgeConfig {
     pub callers: BTreeSet<String>,
 }
 
+/// What is wrong with a configuration and on which line, without the line itself: the one with the
+/// store's address holds the database password, and this text goes to the log. A message that
+/// quotes an address, as one about a value of the wrong type does, is left out for the same reason.
+fn unquoted(mut e: toml::de::Error, text: &str) -> anyhow::Error {
+    let before = e.span().map_or(0, |span| span.start);
+    let breaks = text.bytes().take(before).filter(|b| *b == b'\n').count();
+    e.set_input(None);
+    let said = match e.message() {
+        quoting if quoting.contains("://") => "an address where none belongs",
+        said => said,
+    };
+    anyhow!("line {}: {said}", breaks.saturating_add(1))
+}
+
 impl CoreConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
@@ -153,7 +167,7 @@ impl CoreConfig {
     }
 
     fn parse(text: &str) -> Result<Self> {
-        let config: Self = toml::from_str(text)?;
+        let config: Self = toml::from_str(text).map_err(|e| unquoted(e, text))?;
         config.check()?;
         Ok(config)
     }
@@ -335,6 +349,31 @@ mod tests {
     fn a_misspelt_field_is_refused() {
         let text = VALID.replace("[deployment]", "[deployment]\nsweep_after_second = 1");
         assert!(refused(&text).contains("sweep_after_second"));
+    }
+
+    #[test]
+    fn a_configuration_error_never_shows_the_stores_password() {
+        let url = "url = \"postgres://sluice:secret@localhost/sluice\"";
+        let address = url.strip_prefix("url = ").expect("the address");
+        let mode = "mode = \"test\"";
+        for (right, wrong) in [
+            (url, format!("urll = {address}")),
+            (url, format!("url {address}")),
+            (url, format!("url = 5 {address}")),
+            (mode, format!("mode = {address}")),
+            (mode, format!("store = {address}")),
+        ] {
+            let text = VALID.replace(right, &wrong);
+            let text = if wrong.starts_with("store") {
+                text.replace("[store]", "[stores]")
+            } else {
+                text
+            };
+            let said = refused(&text);
+            assert!(said.contains("line "), "{wrong}: {said}");
+            assert!(!said.contains("secret"), "{wrong}: {said}");
+        }
+        assert!(refused(&VALID.replace("url = ", "urll = ")).contains("urll"));
     }
 
     #[test]

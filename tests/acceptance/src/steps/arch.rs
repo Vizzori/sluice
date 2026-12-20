@@ -308,15 +308,23 @@ async fn plow_tries_tables(w: &mut SluiceWorld) -> Result<(), String> {
             let plow = pg.connect_as_plow(&db).await?;
             let tables = plow
                 .query(
-                    "SELECT quote_ident(schemaname) || '.' || quote_ident(tablename) FROM pg_catalog.pg_tables \
-                     WHERE schemaname NOT IN ('pg_catalog', 'information_schema')",
+                    "SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname), quote_ident(a.attname) \
+                     FROM pg_catalog.pg_class c \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                     JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = 1 \
+                     WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema')",
                     &[],
                 )
                 .await?;
-            let tables: Vec<String> = tables.iter().map(|r| r.get(0)).collect();
+            let tables: Vec<(String, String)> = tables.iter().map(|r| (r.get(0), r.get(1))).collect();
             let mut outcomes = Vec::new();
-            for t in &tables {
-                for sql in [format!("SELECT * FROM {t} LIMIT 1"), format!("DELETE FROM {t}")] {
+            for (t, column) in &tables {
+                for sql in [
+                    format!("SELECT * FROM {t} LIMIT 1"),
+                    format!("INSERT INTO {t} DEFAULT VALUES"),
+                    format!("UPDATE {t} SET {column} = DEFAULT"),
+                    format!("DELETE FROM {t}"),
+                ] {
                     let r = plow.batch_execute(&format!("BEGIN; {sql}; ROLLBACK;")).await;
     #[expect(clippy::let_underscore_must_use, reason = "it fails only when no transaction is left open")]
                     let _ = plow.batch_execute("ROLLBACK").await;
@@ -411,7 +419,8 @@ async fn several_at_once(w: &mut SluiceWorld) -> Result<(), String> {
 async fn exactly_one_sent(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
         let ok = w.answers.iter().filter(|a| a.status == 200).count();
-        ensure!(ok == 1, "{ok} requests passed: {:?}", w.answers.iter().map(|a| a.status).collect::<Vec<_>>());
+        let got: Vec<String> = w.answers.iter().map(|a| format!("{} {}", a.status, String::from_utf8_lossy(&a.body))).collect();
+        ensure!(ok == 1, "{ok} requests passed: {}", got.join("; "));
         let sent = w.provider_received_since_mark().await?.into_iter().filter(|r| r.is_inference()).count();
         ensure!(sent == 1, "the provider received {sent} model requests");
         Ok(())

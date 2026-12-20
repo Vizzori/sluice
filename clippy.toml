@@ -11,6 +11,7 @@ allow-print-in-tests = true
 allow-unwrap-in-tests = true
 
 disallowed-methods = [
+    { path = "deadpool_postgres::ClientWrapper::transaction", reason = "store::connection::begin sets the isolation the locks rely on" },
     { path = "std::env::args", reason = "main reads the command line, and nothing else does" },
     { path = "std::io::stderr", reason = "kernel::log is the only log" },
     { path = "std::io::stdout", reason = "only an operator command prints" },

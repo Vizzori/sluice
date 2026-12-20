@@ -11,7 +11,7 @@ use rustls::{
     client::danger::HandshakeSignatureValid,
     pki_types::{CertificateDer, PrivateKeyDer, UnixTime},
     server::{
-        WebPkiClientVerifier,
+        NoServerSessionStorage, WebPkiClientVerifier,
         danger::{ClientCertVerified, ClientCertVerifier},
     },
 };
@@ -49,6 +49,9 @@ pub fn acceptor(cert: &Path, key: &Path, clients: Option<Clients<'_>>) -> Result
         .with_single_cert(certificates(cert)?, private_key(key)?)
         .with_context(|| format!("using the certificate {}", cert.display()))?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    // A session taken up again skips the client's certificate, which may have expired since.
+    config.session_storage = Arc::new(NoServerSessionStorage {});
+    config.send_tls13_tickets = 0;
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 

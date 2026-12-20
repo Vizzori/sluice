@@ -1,7 +1,7 @@
 //! Steps of sluice's own scenarios (`features/own`): what a requirement says and none of its
 //! generated scenarios shows.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, bail, ensure};
 use cucumber::{given, then, when};
@@ -9,12 +9,16 @@ use serde_json::{Value, json};
 
 use crate::{
     answer::Answer,
-    deployment::PartName,
+    deployment::{PartName, raw_request_of, rustls_client_config},
     step,
     steps::arch::check_caller_and_time,
     store::PgServer,
     world::{Kind, Registration, SluiceWorld, TeamSpec, dec},
 };
+
+/// A call that changes nothing: the spend of an attempt nobody registered.
+const SPEND_OF_NONE: &str =
+    "GET /v1/admin/attempts/att-1/spend HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 
 #[when(regex = r"^a client with (.+) connects to the (admin listener|core's internal listener)$")]
 async fn client_connects(
@@ -38,9 +42,102 @@ async fn client_connects(
             _ => dep.internal_addr(),
         };
         let outcome = dep
-            .raw_request(addr, identity, "GET /v1/admin/attempts/att-1/spend HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .raw_request(addr, identity, SPEND_OF_NONE)
             .await?;
         w.scratch.insert("connections".into(), json!([[certificate, outcome]]));
+        Ok(())
+    }
+}
+
+/// Long enough for a first call on a busy machine.
+const SHORT_LIVED: Duration = Duration::from_secs(5);
+
+#[given(regex = r"^an admin client whose certificate is about to expire has sent a call$")]
+async fn short_lived_client(w: &mut SluiceWorld) -> Result<(), String> {
+    step! {
+        let dep = w.dep().await?;
+        let dir = dep.core_config().parent().context("the deployment has no directory")?.to_path_buf();
+        // To the second, so it has expired once a whole second more than its life has passed.
+        let expired = tokio::time::Instant::now() + SHORT_LIVED + Duration::from_secs(1);
+        let identity = dep.pki.admin_client_for(&dir, SHORT_LIVED.try_into()?)?;
+        let client = Arc::new(rustls_client_config(&dep.pki.root.cert_pem, Some(&identity))?);
+        let outcome = raw_request_of(client.clone(), dep.admin_addr(), SPEND_OF_NONE).await?;
+        ensure!(outcome.starts_with("ANSWERED: HTTP/1.1 404"), "fixture: with a valid certificate: {outcome}");
+        w.short_lived = Some((client, expired));
+        Ok(())
+    }
+}
+
+#[when(
+    regex = r"^its certificate has expired and it connects again, with the TLS session it kept$"
+)]
+async fn expired_client_connects(w: &mut SluiceWorld) -> Result<(), String> {
+    step! {
+        let (client, expired) = w.short_lived.take().context("no client with a certificate")?;
+        tokio::time::sleep_until(expired).await;
+        let outcome = raw_request_of(client, w.dep().await?.admin_addr(), SPEND_OF_NONE).await?;
+        w.scratch.insert("connections".into(), json!([["an expired certificate", outcome]]));
+        Ok(())
+    }
+}
+
+#[when(regex = r"^plow's admin client sends half of a registration and then nothing more$")]
+async fn half_a_registration(w: &mut SluiceWorld) -> Result<(), String> {
+    step! {
+        let dep = w.dep().await?;
+        let client = dep.pki.admin_client.clone();
+        let request = "PUT /v1/admin/attempts/att-half HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n{\"teamId\":";
+        let outcome = dep.raw_request(dep.admin_addr(), Some(&client), request).await?;
+        w.scratch.insert("half".into(), json!(outcome));
+        Ok(())
+    }
+}
+
+#[then(
+    regex = r"^the core answers 400 with the code `request_refused`, and the refusal is on record$"
+)]
+async fn half_refused(w: &mut SluiceWorld) -> Result<(), String> {
+    step! {
+        let outcome = w.scratch.get("half").and_then(Value::as_str).context("nothing was sent")?;
+        ensure!(
+            outcome.starts_with("ANSWERED: HTTP/1.1 400") && outcome.contains("\"request_refused\""),
+            "the half registration got: {outcome}"
+        );
+        let rows = w.dep().await?.ops("admin-log").await?;
+        let e = rows.iter().find(|r| r["target"] == json!("att-half")).context("the call is not in the admin log")?;
+        check_caller_and_time(e)?;
+        ensure!(e["status"] == json!(400) && e["request"].is_null(), "the entry is {e}");
+        Ok(())
+    }
+}
+
+#[when(regex = r"^every part of sluice has started$")]
+async fn every_part_started(w: &mut SluiceWorld) -> Result<(), String> {
+    step! { w.dep().await.map(|_| ()) }
+}
+
+/// The parts with a listener that answers every request `501`. A part goes from here, and
+/// `stubs.feature` with the last one, when it is implemented.
+const STUBS: [PartName; 5] = [
+    PartName::Core,
+    PartName::Broker,
+    PartName::AttemptEdge,
+    PartName::TrustedEdge,
+    PartName::Mock,
+];
+
+#[then(regex = r"^the log of each part that answers every request 501 warns of it$")]
+async fn stubs_warn(w: &mut SluiceWorld) -> Result<(), String> {
+    step! {
+        let dep = w.dep().await?;
+        for part in STUBS {
+            let log = dep.log(part);
+            let warned = log
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .any(|line| line["level"] == "warn" && line["message"].as_str().is_some_and(|m| m.contains("stub")));
+            ensure!(warned, "{part:?} does not say that it is a stub:\n{log}");
+        }
         Ok(())
     }
 }
@@ -215,6 +312,22 @@ async fn nothing_changed_and_each_passes(w: &mut SluiceWorld) -> Result<(), Stri
     }
 }
 
+#[given(
+    regex = r"^the budget store's database gives every transaction `repeatable read` by default$"
+)]
+async fn stricter_database(w: &mut SluiceWorld) -> Result<(), String> {
+    step! {
+        let dep = w.dep().await?;
+        let (pg, db) = (PgServer::get().await?, dep.database.clone());
+        let setting = format!("ALTER DATABASE {db} SET default_transaction_isolation = 'repeatable read'");
+        pg.connect_as_sluice(&db).await?.batch_execute(&setting).await?;
+        let row = pg.connect_as_sluice(&db).await?.query_one("SHOW default_transaction_isolation", &[]).await?;
+        ensure!(row.get::<_, String>(0) == "repeatable read", "fixture: the database kept its default");
+        // A connection keeps the default it was opened with.
+        dep.restart(PartName::Core).await
+    }
+}
+
 #[given(regex = r"^a team whose monthly budget covers three attempts$")]
 async fn team_of_three(w: &mut SluiceWorld) -> Result<(), String> {
     step! {
@@ -281,6 +394,73 @@ async fn one_created(w: &mut SluiceWorld) -> Result<(), String> {
 #[then(regex = r"^the team can still give two attempts their budget$")]
 async fn room_for_two(w: &mut SluiceWorld) -> Result<(), String> {
     step! { w.assert_room("team-a", dec("2")).await }
+}
+
+#[given(regex = r"^the attempt `(.+)` of the team is registered$")]
+async fn other_registered(w: &mut SluiceWorld, id: String) -> Result<(), String> {
+    step! { w.register(&id, Registration::new("team-a", dec("1"), "PT30M")).await }
+}
+
+#[when(regex = r"^plow registers `(.+)` too, and asks for its ticket and its spend$")]
+async fn registers_unkeepable(w: &mut SluiceWorld, id: String) -> Result<(), String> {
+    step! {
+        let registration = SluiceWorld::registration_body("team-a", dec("1"), "PT30M");
+        let ticket = SluiceWorld::ticket_body(Duration::from_secs(600), None);
+        w.answers = vec![
+            w.register_raw(&id, registration).await?,
+            w.create_ticket_raw(&id, ticket).await?,
+            w.spend_raw(&id).await?,
+        ];
+        Ok(())
+    }
+}
+
+#[then(regex = r"^the registration is answered 400 with the code `request_refused`$")]
+async fn registration_refused(w: &mut SluiceWorld) -> Result<(), String> {
+    step! { w.answers.first().context("plow sent nothing")?.expect_error(400, "request_refused") }
+}
+
+#[then(regex = r"^the ticket and the spend are answered 404 with the code `attempt_unknown`$")]
+async fn ticket_and_spend_unknown(w: &mut SluiceWorld) -> Result<(), String> {
+    step! {
+        ensure!(w.answers.len() == 3, "plow sent {} calls", w.answers.len());
+        for a in w.answers.iter().skip(1) {
+            a.expect_error(404, "attempt_unknown")?;
+        }
+        Ok(())
+    }
+}
+
+#[given(regex = r"^an attempt registered for one minute$")]
+async fn registered_for_a_minute(w: &mut SluiceWorld) -> Result<(), String> {
+    step! {
+        let team = w.ensure_team(Kind::Anthropic).await?;
+        w.register("att-minute", Registration::new(&team, dec("1"), "PT1M")).await
+    }
+}
+
+#[when(regex = r"^plow asks for a ticket that lives fifteen minutes$")]
+async fn asks_for_long_ticket(w: &mut SluiceWorld) -> Result<(), String> {
+    step! {
+        let registered = w.spend("att-minute").await?;
+        w.scratch.insert("registered".into(), registered.raw);
+        let body = SluiceWorld::ticket_body(Duration::from_secs(1800), Some(900));
+        let a = w.create_ticket_raw("att-minute", body).await?;
+        w.set_last(a);
+        Ok(())
+    }
+}
+
+#[then(regex = r"^the ticket lapses at the moment the registration does$")]
+async fn ticket_within_registration(w: &mut SluiceWorld) -> Result<(), String> {
+    step! {
+        let a = w.last()?;
+        a.expect_status(201)?;
+        let lapses = a.json()?["expiresAt"].clone();
+        let registered = w.scratch.get("registered").context("no reading")?["expiresAt"].clone();
+        ensure!(lapses.is_string() && lapses == registered, "the ticket lapses at {lapses}, the registration at {registered}");
+        Ok(())
+    }
 }
 
 #[given(regex = r"^one attempt of the team is registered$")]

@@ -30,6 +30,8 @@ pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 pub const SWEEP_AFTER_SECONDS: u64 = 3;
 /// The request log retention period this test deployment sets.
 pub const RETENTION_DAYS: u64 = 30;
+/// How long a raw request waits for its answer: longer than sluice waits for a request's body.
+const ANSWER_WITHIN: Duration = Duration::from_secs(15);
 /// How long a part may take to stop after SIGTERM.
 const STOP_WITHIN: Duration = Duration::from_secs(30);
 
@@ -488,7 +490,7 @@ callers = ["plow-core", "plumb-review", "trusted-repo"]
                 &format!("127.0.0.1:{}", self.ports.internal),
                 &format!("127.0.0.1:{internal}"),
             );
-        let config = self.dir.path().join("core-production.toml");
+        let config = self.dir.path().join("core-2.toml");
         std::fs::write(&config, prod)?;
         let output = tokio::process::Command::new(sluice_bin())
             .arg("core")
@@ -553,28 +555,7 @@ callers = ["plow-core", "plumb-review", "trusted-repo"]
         request: &str,
     ) -> Result<String> {
         let config = rustls_client_config(&self.pki.root.cert_pem, identity)?;
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-        let tcp = tokio::net::TcpStream::connect(addr).await?;
-        let name = rustls::pki_types::ServerName::try_from("localhost")?;
-        let mut tls = match connector.connect(name, tcp).await {
-            Ok(t) => t,
-            Err(e) => return Ok(format!("refused in the handshake: {e}")),
-        };
-        if let Err(e) = tls.write_all(request.as_bytes()).await {
-            return Ok(format!("refused before the request was read: {e}"));
-        }
-        let mut buf = Vec::new();
-        Ok(
-            match tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut buf)).await {
-                Ok(Err(e)) if buf.is_empty() => format!("refused before the request was read: {e}"),
-                Ok(_) if buf.is_empty() => "closed with no answer".into(),
-                Ok(_) => format!(
-                    "ANSWERED: {}",
-                    String::from_utf8_lossy(&buf[..buf.len().min(200)])
-                ),
-                Err(_) => "ANSWERED: nothing, but the connection stayed open".into(),
-            },
-        )
+        raw_request_of(Arc::new(config), addr, request).await
     }
 
     pub fn admin_base(&self) -> String {
@@ -619,6 +600,37 @@ callers = ["plow-core", "plumb-review", "trusted-repo"]
     pub fn trusted_client(&self, identity: Option<&Pem>) -> Result<reqwest::Client> {
         https_client(&self.pki.root.cert_pem, identity, None)
     }
+}
+
+/// As `Deployment::raw_request`, for a client that keeps its configuration, and with it the TLS
+/// sessions it may take up again.
+pub async fn raw_request_of(
+    client: Arc<rustls::ClientConfig>,
+    addr: SocketAddr,
+    request: &str,
+) -> Result<String> {
+    let connector = tokio_rustls::TlsConnector::from(client);
+    let tcp = tokio::net::TcpStream::connect(addr).await?;
+    let name = rustls::pki_types::ServerName::try_from("localhost")?;
+    let mut tls = match connector.connect(name, tcp).await {
+        Ok(t) => t,
+        Err(e) => return Ok(format!("refused in the handshake: {e}")),
+    };
+    if let Err(e) = tls.write_all(request.as_bytes()).await {
+        return Ok(format!("refused before the request was read: {e}"));
+    }
+    let mut buf = Vec::new();
+    Ok(
+        match tokio::time::timeout(ANSWER_WITHIN, tls.read_to_end(&mut buf)).await {
+            Ok(Err(e)) if buf.is_empty() => format!("refused before the request was read: {e}"),
+            Ok(_) if buf.is_empty() => "closed with no answer".into(),
+            Ok(_) => format!(
+                "ANSWERED: {}",
+                String::from_utf8_lossy(&buf[..buf.len().min(1000)])
+            ),
+            Err(_) => "ANSWERED: nothing, but the connection stayed open".into(),
+        },
+    )
 }
 
 pub fn random_hex(bytes: usize) -> String {

@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, ensure};
 
-use super::connection::Store;
+use super::connection::{Store, begin};
 
 const MIGRATIONS: [(i32, &str); 1] = [(
     1,
@@ -14,7 +14,7 @@ impl Store {
     /// the database before it serves anything.
     pub async fn prepare(&self) -> Result<()> {
         let mut connection = self.connection().await?;
-        let tx = connection.transaction().await?;
+        let tx = begin(&mut connection).await?;
         tx.execute(
             "SELECT pg_advisory_xact_lock(hashtextextended('sluice/migrations', 0))",
             &[],

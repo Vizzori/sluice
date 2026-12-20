@@ -15,6 +15,15 @@ Feature: The admin listener and the admin log, beyond their scenarios
       | the certificate of plow's core |
       | the certificate of an edge     |
 
+  Scenario: A client certificate that expired opens nothing, whatever it opened before
+    Given an admin client whose certificate is about to expire has sent a call
+    When its certificate has expired and it connects again, with the TLS session it kept
+    Then the connection is refused before any request is read
+
+  Scenario: A call whose body never ends is refused
+    When plow's admin client sends half of a registration and then nothing more
+    Then the core answers 400 with the code `request_refused`, and the refusal is on record
+
   Scenario: A refused admin call is on record too
     Given a registration sluice refused because it does not hold the team
     When an operator reads the admin log

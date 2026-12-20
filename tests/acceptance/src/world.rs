@@ -297,6 +297,8 @@ pub struct SluiceWorld {
     pub spend_snapshot: Option<Spend>,
     pub held: Vec<Held>,
     pub runs: Vec<StreamRun>,
+    /// A client whose certificate has expired at the given time.
+    pub short_lived: Option<(Arc<rustls::ClientConfig>, tokio::time::Instant)>,
     pub scratch: BTreeMap<String, Value>,
     seq: u64,
 }
@@ -337,6 +339,7 @@ impl SluiceWorld {
             spend_snapshot: None,
             held: Vec::new(),
             runs: Vec::new(),
+            short_lived: None,
             scratch: BTreeMap::new(),
             seq: 0,
         })
